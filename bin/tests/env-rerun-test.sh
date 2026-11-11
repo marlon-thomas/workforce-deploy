@@ -3,7 +3,8 @@
 # 387). The installer renders .env from env.j2 with what install.sh hands Ansible (its WFV_ lines). On a first install
 # those come from environments/<env>.env; on a second run from .env itself. This renders a first install, changes
 # settings the way bin/staff-mail.sh, Setup -> Email and a person editing .env do, runs the second render with
-# install.sh's own WFV_ lines, and checks every setting reads back the same, with none lost or added.
+# install.sh's own WFV_ lines, puts it in place with the role's own shell, which keeps what env.j2 doesn't write
+# (Workforce issues 150 and 431), and checks every setting reads back the same, with none lost or added.
 #   ./bin/tests/env-rerun-test.sh      exit 0 = all pass
 # Needs python3 with jinja2, which Ansible renders with; without it the test is SKIPPED. No Docker, no network.
 set -uo pipefail
@@ -74,21 +75,58 @@ set_all FEEDBACK_INSTALLATION riverside FEEDBACK_GITHUB_REPO example-org/feedbac
   OPS_ALERT_EMAIL ops@elsewhere.example OPS_HEARTBEAT_URL "'https://ping.example/abc'" \
   ADMIN_RECOVERY_EMAIL recovery@elsewhere.example WORKFORCE_SERVER_HEALTH_VISIBLE false SERVER_ACTIONS off \
   WORKFORCE_MAX_BODY_BYTES 2MB
+# Settings env.j2 doesn't write at all (Workforce issues 150 and 431): the off-site target's keys and one more, added by
+# hand, and the test inbox's, written the way bin/test-inbox.sh writes them (the bcrypt hash has $ signs).
+INBOX_HASH='$2a$14$FictitiousFictitiousFuFictitiousFictitiousFictitious.Aa1'
+set_all AWS_ACCESS_KEY_ID AKIAEXAMPLE AWS_SECRET_ACCESS_KEY "'example/aws+secret'" \
+  OPERATOR_NOTE "'kept by hand, with spaces'" OPERATOR_NOTE "'the last one'" \
+  TEST_INBOX "'on'" TEST_INBOX_HOSTNAME "'testmail.carehome.example.test'" \
+  TEST_INBOX_PASSWORD "'0123456789abcdef'" TEST_INBOX_HASH "'${INBOX_HASH}'"
+# A setting nothing reads any more, which a server installed earlier still has.
+set_all WORKFORCE_CARE_AVAILABLE false
+# One setting twice, as an editor can leave it: the last line is the one that counts.
+printf "OPERATOR_NOTE='the last one, really'\nexport OPERATOR_EXPORTED=yes\n" >> "$TMP/.env"
 
 # --- the installer runs again: the environment file, then .env (which wins), then its gateway fallbacks
-(
-  set +u
-  cd "$TMP" || exit 1
-  # shellcheck disable=SC1091
-  . "$ROOT/environments/test.env"
-  # shellcheck disable=SC1091
-  . ./.env
-  RECOVERING=0 GW_CADDYFILE="${GATEWAY_CADDYFILE:-}" GW_IMAGE="${GATEWAY_IMAGE:-}" ANSIBLE_SOCK="${DOCKER_SOCK}"
-  . "$TMP/wfv.sh"
-  render "$TMP/again.env"
-) || { echo "FAIL: the second render"; exit 1; }
+# The server's folder, with the shell of the role's task that puts the rendered file in place, as ansible runs it.
+BOX="$TMP/box"; mkdir -p "$BOX/bin/lib"; cp "$ROOT/bin/lib/common.sh" "$BOX/bin/lib/"
+awk '
+  /^ *- name: \.env replaced by it/ { found = 1; next }
+  found && /^ *ansible\.builtin\.shell: \|/ { match($0, /^ */); pad = RLENGTH + 2; body = 1; next }
+  body && substr($0, 1, pad) ~ /^ +$/ { print substr($0, pad + 1); next }
+  body { exit }' "$ROOT/ansible/roles/workforce/tasks/main.yml" | sed "s|/opt/workforce-deploy|$BOX|g" > "$TMP/role.sh"
+grep -q '^env_keep_unwritten ' "$TMP/role.sh" || { echo "FAIL: the role's task that replaces .env isn't where this test looks"; exit 1; }
+# ansible splits a shell task's text on quotes before running it, comments included (Workforce issue 548).
+check "the role's shell: quotes balance, for ansible" \
+  "$(( $(tr -cd "'" < "$TMP/role.sh" | wc -c) % 2 )):$(( $(tr -cd '"' < "$TMP/role.sh" | wc -c) % 2 ))" 0:0
+role() { bash "$TMP/role.sh" > "$TMP/role.out" 2>&1; }
+run_again() { # run_again [version] — render env.j2 from $BOX/.env, as a re-run does, and put it in place
+  (
+    set +u
+    cd "$BOX" || exit 1
+    # shellcheck disable=SC1091
+    . "$ROOT/environments/test.env"
+    # shellcheck disable=SC1091
+    . ./.env
+    RECOVERING=0 GW_CADDYFILE="${GATEWAY_CADDYFILE:-}" GW_IMAGE="${GATEWAY_IMAGE:-}" ANSIBLE_SOCK="${DOCKER_SOCK}"
+    APP_VERSION="${1:-$APP_VERSION}"
+    . "$TMP/wfv.sh"
+    render "$BOX/.env.rendered"
+  ) || { echo "FAIL: the render of a second run"; exit 1; }
+  role
+}
+cp "$TMP/.env" "$BOX/.env"; chmod 644 "$BOX/.env"
+( umask 077; : > "$BOX/.env.rendered" )   # ansible's template task makes it 0600
+run_again 0.2.130; check "the role puts the new .env in place" "$?" 0
+check "it prints nothing, so no value" "$(cat "$TMP/role.out")" ""
+check "nothing of the render is left beside .env" "$([ -e "$BOX/.env.rendered" ] && echo left || echo gone)" gone
+check ".env is the rendered file, owner-only" "$(stat -c %a "$BOX/.env")" 600
+cp "$BOX/.env" "$TMP/again.env"
+# The version is env.j2's: the new one, not the old .env's. Set back so the comparison below covers the rest.
+check "env.j2's own setting is updated" "$(env_get APP_VERSION "$TMP/again.env")" 0.2.130
+env_set APP_VERSION 0.2.129 "$TMP/again.env"
 
-keys() { grep -oE '^[A-Z_][A-Z0-9_]*=' "$1" | tr -d = | sort | tr '\n' ' '; }
+keys() { grep -oE '^(export )?[A-Z_][A-Z0-9_]*=' "$1" | sed 's/^export //' | tr -d = | grep -vxF "${ENV_RETIRED_KEYS// /$'\n'}" | sort -u | tr '\n' ' '; }
 check "the same settings, none lost or added" "$(keys "$TMP/again.env")" "$(keys "$TMP/.env")"
 # Read back as the tools read .env (env_get) and as bash and compose do (sourced).
 sourced() { ( set +u; . "$1" >/dev/null 2>&1; printf '%s' "${!2}" ); }
@@ -100,6 +138,39 @@ check "staff email still on" "$(sourced "$TMP/again.env" MAIL_SERVER_URL)" http:
 check "feedback still filed" "$(sourced "$TMP/again.env" FEEDBACK_GITHUB_APP_ID)" 12345
 check "the app's request limit survives" "$(sourced "$TMP/again.env" WORKFORCE_MAX_BODY_BYTES)" 2MB
 check "a model with spaces survives" "$(sourced "$TMP/again.env" AI_MODEL)" "fictional model 7b"
+# What env.j2 doesn't write.
+inbox_lines() { grep '^TEST_INBOX' "$1" | sort; }
+check "the test inbox's four settings are kept byte for byte (Workforce issue 431)" "$(inbox_lines "$TMP/again.env")" "$(inbox_lines "$TMP/.env")"
+check "the test inbox: all four" "$(inbox_lines "$TMP/again.env" | wc -l | tr -d ' ')" 4
+check "the test inbox: its hash still reads as it was made" "$(sourced "$TMP/again.env" TEST_INBOX_HASH)" "$INBOX_HASH"
+check "the off-site target's key is kept" "$(sourced "$TMP/again.env" AWS_SECRET_ACCESS_KEY)" example/aws+secret
+check "a setting there twice is kept once, its last value" \
+  "$(grep -c '^OPERATOR_NOTE=' "$TMP/again.env"):$(sourced "$TMP/again.env" OPERATOR_NOTE)" "1:the last one, really"
+check "one written with export is kept" "$(sourced "$TMP/again.env" OPERATOR_EXPORTED)" yes
+check "a retired setting is dropped" "$(grep -c '^WORKFORCE_CARE_AVAILABLE=' "$TMP/again.env")" 0
+for k in $ENV_RETIRED_KEYS; do
+  check "retired: $k is used nowhere" "$(grep -rlwF -- "$k" "$ROOT"/compose*.yaml "$ROOT/ansible" "$ROOT/environments" "$ROOT/bin" \
+    | grep -v -e '/bin/lib/common.sh$' -e '/bin/tests/' | wc -l | tr -d ' ')" 0
+done
+
+# --- and again: nothing changes, and the role says so to ansible
+cp "$BOX/.env" "$TMP/before.env"
+run_again; check "a third run works" "$?" 0
+check "a third run says unchanged" "$(cat "$TMP/role.out")" unchanged
+check "a third run changes nothing" "$(cmp -s "$BOX/.env" "$TMP/before.env" && echo same || echo different)" same
+
+# --- a first install stopped before there was any .env to keep from
+rm -f "$BOX/.env"; printf 'A=1\n' > "$BOX/.env.rendered"
+role; check "no .env yet: the render goes in" "$?:$(cat "$BOX/.env")" "0:A=1"
+
+# --- a value over two lines would be cut short: refused by name, and .env stays as it was
+printf "A=0\nOPERATOR_CERT='fictitious first line\nsecond line'\n" > "$BOX/.env"; cp "$BOX/.env" "$TMP/before.env"
+printf 'A=1\n' > "$BOX/.env.rendered"
+role; check "a value over two lines: the install stops" "$([ "$?" -ne 0 ] && echo stopped)" stopped
+check "a value over two lines: .env is as it was" "$(cmp -s "$BOX/.env" "$TMP/before.env" && echo same || echo different)" same
+check "a value over two lines: named, in words" "$(grep -c '^\.env: the value of OPERATOR_CERT runs over more than one line' "$TMP/role.out")" 1
+check "a value over two lines: its value isn't printed" "$(grep -c fictitious "$TMP/role.out")" 0
+check "a value over two lines: no copy of the settings is left" "$([ -e "$BOX/.env.rendered" ] && echo left || echo gone)" gone
 
 # Second review of the controller bundle, findings 5 and 7: an old .env's SIGNIN_SMTP_STARTTLS=false with no sign-in
 # route was only the old default. The installer reads it as true, and update.sh sets it to true; next to a route it

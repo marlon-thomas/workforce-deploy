@@ -211,9 +211,11 @@ fi
 echo "== settings reach the app"
 # compose.yaml reads its settings from .env. The installer renders .env from env.j2, with the values
 # install.sh hands Ansible as WFV_*: from environments/<env>.env on a first install, and from .env
-# itself when it runs again. A setting missing from either step arrives empty, and a value set in
-# .env is lost the next time the installer runs (Workforce issues 376 and 387: the AI, staff email
-# and feedback settings). bin/tests/env-rerun-test.sh checks the second run itself.
+# itself when it runs again. A setting env.j2 writes that install.sh doesn't pass in arrives empty, and
+# a value set in .env is lost the next time the installer runs (Workforce issues 376 and 387: the AI,
+# staff email and feedback settings). One that env.j2 doesn't write never arrives from the environment
+# file; in a server's .env it is kept as it is (Workforce issue 150). bin/tests/env-rerun-test.sh checks
+# the second run itself.
 if python3 -I - <<'PY'; then echo "ok   compose.yaml <- env.j2 <- install.sh"; else bad "settings wiring (see above)"; fi
 import re
 import sys
@@ -229,7 +231,9 @@ inputs = set(re.findall(r"\{\{\s*([a-z_][a-z0-9_]*)", env_j2))
 passed = set(re.findall(r"\bWFV_([a-z0-9_]+)=", install))
 
 # Written into .env by a script of their own, not by env.j2: bin/test-inbox.sh sets these on the TEST
-# appliance only, and deploy_to_test.py runs it on every deploy (prod-guards keep them out of production).
+# appliance only, and deploy_to_test.py runs it on every deploy (prod-guards keep them out of production). When
+# the installer runs again they stay in .env as they are, so the test inbox keeps its password (the workforce
+# role's .env task, common.sh env_keep_unwritten; Workforce issue 431).
 outside_env_j2 = {"TEST_INBOX_HOSTNAME", "TEST_INBOX_HASH"}
 
 failed = False

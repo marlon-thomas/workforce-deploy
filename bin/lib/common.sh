@@ -271,6 +271,50 @@ signin_starttls_old_default() {
   env_set SIGNIN_SMTP_STARTTLS true "$file"
 }
 
+# Settings no longer used, which a run of the installer drops from .env: nothing reads them, and kept they would be
+# carried along for ever. Separated by spaces; only names that nothing here uses (bin/tests/env-rerun-test.sh checks).
+ENV_RETIRED_KEYS="WORKFORCE_CARE_AVAILABLE"
+
+# env_keep_unwritten NEW OLD — the installer renders .env afresh from env.j2 (NEW). Every setting in the server's
+# .env (OLD) that NEW doesn't write is added to the end of NEW, its line as it was, so a run of the installer never
+# loses one (Workforce issues 150 and 431): the off-site target's AWS_* keys, the test inbox, or anything else an
+# operator added by hand. The settings NEW writes (the pinned version, the image, ...) stay NEW's, and
+# ENV_RETIRED_KEYS are dropped. A setting in OLD more than once is kept once, its last line, the one that counts when
+# sourced. No OLD = nothing to keep. Never prints a value. A kept value that runs over more than one line would be
+# cut short and leave NEW unreadable: refused, naming the setting, with NEW as it was.
+env_keep_unwritten() {
+  local new="$1" old="$2" kept rc=0
+  [ -f "$new" ] || return 1
+  [ -f "$old" ] || return 0
+  kept="$(awk -v retired="$ENV_RETIRED_KEYS" '
+    function key(line) {
+      sub(/^[ \t]*(export[ \t]+)?/, "", line)
+      return match(line, /^[A-Za-z_][A-Za-z0-9_]*=/) ? substr(line, 1, RLENGTH - 1) : ""
+    }
+    function unclosed(line,   v, q) {   # it opens a quote that this line never closes
+      v = substr(line, index(line, "=") + 1); q = substr(v, 1, 1)
+      return (q == "\047" || q == "\"") && index(substr(v, 2), q) == 0
+    }
+    BEGIN { n = split(retired, r, " "); for (i = 1; i <= n; i++) skip[r[i]] = 1; n = 0 }
+    { k = key($0) }
+    k == "" { next }
+    part == "new" { skip[k] = 1; next }
+    k in skip { next }
+    { if (!(k in last)) order[++n] = k; last[k] = $0 }
+    END {
+      for (i = 1; i <= n; i++) if (unclosed(last[order[i]])) { bad = 1; print order[i] }
+      if (bad) exit 3
+      for (i = 1; i <= n; i++) print last[order[i]]
+    }' part=new "$new" part=old "$old")" || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    echo "${old##*/}: the value of ${kept//$'\n'/, } runs over more than one line, so it can't be kept safely. Put it on one line, in single quotes, then run the installer again. ${old##*/} was not changed." >&2
+  fi
+  [ "$rc" -eq 0 ] || return 1
+  [ -n "$kept" ] || return 0
+  printf '\n# Kept from this server'"'"'s .env when the installer ran again: settings env.j2 does not write.\n%s\n' \
+    "$kept" >> "$new"
+}
+
 # env_single_quote VALUE — VALUE as .env must hold anything that isn't a plain word. compose and bash
 # both read single quotes literally, so $, #, spaces and double quotes are safe. Two things can't be
 # held: a single quote, and a backslash (compose takes \' as not closing the quote, so a value ending

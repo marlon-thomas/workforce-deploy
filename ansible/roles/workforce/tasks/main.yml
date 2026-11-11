@@ -2,17 +2,39 @@
 # workforce — application plane: env, truststore, app containers (after identity
 # plane convergence, handled by the authentik role).
 
+# What .env keeps when the installer runs again. bin/recover.sh puts back the .env that came with the
+# copy, and all of it is kept as it was (keep_env). Any other run renders it from env.j2, with what .env
+# already says (install.sh passes it all in), and every setting env.j2 doesn't write is carried over from
+# the old .env as it was (common.sh env_keep_unwritten, Workforce issues 150 and 431), so nothing set
+# there is lost. bin/tests/env-rerun-test.sh runs the second task's shell.
 - name: .env present with pinned version and correct image path
-  ansible.builtin.template:
-    src: env.j2
-    dest: /opt/workforce-deploy/.env
-    owner: "{{ service_user }}"
-    group: "{{ service_user }}"
-    mode: "0600"
-  no_log: true   # carries SMTP_PASSWORD / DUCKDNS_API_TOKEN (--diff would print them)
-  # bin/recover.sh puts back the .env that came with the copy, as it was. Any other run renders it
-  # from what .env already says (install.sh passes it all in), so a setting made there is kept.
   when: not (keep_env | default(false) | bool)
+  block:
+    - name: .env rendered from env.j2 beside the current one
+      ansible.builtin.template:
+        src: env.j2
+        dest: /opt/workforce-deploy/.env.rendered
+        owner: "{{ service_user }}"
+        group: "{{ service_user }}"
+        mode: "0600"
+      no_log: true   # carries SMTP_PASSWORD / DUCKDNS_API_TOKEN (--diff would print them)
+      changed_when: false   # the next task says whether .env itself changed
+
+    # If anything here fails, .env is still the old one, whole. Prints no value of .env.
+    - name: .env replaced by it, keeping every setting env.j2 doesn't write
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cd /opt/workforce-deploy
+        . ./bin/lib/common.sh
+        trap 'rm -f .env.rendered' EXIT
+        env_keep_unwritten .env.rendered .env
+        if cmp -s .env.rendered .env; then echo unchanged; fi
+        # One rename, so nothing ever reads half a file. Unchanged too: the owner and mode are put right.
+        mv -f .env.rendered .env
+      args:
+        executable: /bin/bash
+      register: env_written
+      changed_when: "'unchanged' not in env_written.stdout"
 
 # Workforce issue 555. The certificate goes into the folder the keytool container mounts, and is removed after: it
 # used to go to the host's /tmp, which the container never sees, so every import failed and the task passed on its
