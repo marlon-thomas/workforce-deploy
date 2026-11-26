@@ -16,8 +16,7 @@
 #   4. .env names the digest (APP_DIGEST), so compose runs those bytes and no others.
 #
 # cosign.pub comes from the private repository's committed copy, carried here by a reviewed change. It
-# is never fetched at run time. Until the owner makes the release key (Workforce issue 353) there is
-# none, and every Workforce image is refused.
+# is never fetched at run time. Without it every Workforce image is refused (Workforce issue 353).
 #
 # cosign itself runs from its official image, pinned by digest like every other tool here (ADR-0015;
 # bin/digest-check.py checks the pin daily). That index digest is the v3.1.4 release that Sigstore

@@ -202,14 +202,14 @@ fi
 
 echo "== the release key"
 # install.sh and update.sh use a Workforce image only by the digest the key behind cosign.pub signed
-# (bin/lib/signatures.sh). Until the owner makes the key (Workforce issue 353) there is no cosign.pub,
-# and the scripts refuse every image; that is expected here, not a failure.
+# (bin/lib/signatures.sh). cosign.pub is committed (Workforce issue 353); a bundle without one refuses
+# every image, so a missing one fails here.
 if [ -e cosign.pub ]; then
   # shellcheck source=lib/signatures.sh
   KEY_PROBLEM="$(. bin/lib/signatures.sh && release_key_problem)"
   if [ -n "$KEY_PROBLEM" ]; then bad "cosign.pub: $KEY_PROBLEM"; else echo "ok   cosign.pub is one public key"; fi
 else
-  echo "ok   no cosign.pub yet (Workforce issue 353): every Workforce image is refused until it is committed"
+  bad "no cosign.pub: every install and update would refuse every Workforce image (Workforce issue 353)"
 fi
 if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   PRIVATE_KEYS="$(git grep -lE -- '-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----' -- . 2>/dev/null | grep -v '^bin/ci-validate.sh$' || true)"

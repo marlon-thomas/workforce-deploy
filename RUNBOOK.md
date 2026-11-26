@@ -127,8 +127,9 @@ refused, and nothing is changed. `./bin/verify-image.sh <version>` makes the sam
 
 - `cosign.pub`, at the top of this bundle, is the release key's public half: a committed copy of
   the one in the Workforce source repository, carried here by a reviewed change. It is never
-  downloaded while installing or updating. **Until the release key exists there is no
-  `cosign.pub`, and every Workforce image is refused** ("No release key yet").
+  downloaded while installing or updating. Without it every Workforce image is refused ("No
+  release key yet"). The key was made on 26 November 2026; releases before it (0.2.129 and
+  earlier) were never signed, so they are refused too: install a release signed after that date.
 - cosign runs from its official image, pinned by digest (`bin/lib/signatures.sh`); nothing is
   installed on the server. It talks to the image registry only: no transparency log or other
   public service.
