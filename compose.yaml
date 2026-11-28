@@ -1102,7 +1102,11 @@ services:
     logging: *default-logging
     stop_grace_period: 30s
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      # Both TCP and the socket. On a new volume the image first runs a socket-only server to initialise, then stops
+      # it and starts the real one: a socket check alone called that first server healthy, and a pg_dump in the gap
+      # failed ("No such file or directory"; Workforce issue 504). The real server can answer on TCP ~0.1 s before
+      # its socket, so TCP alone is not enough either: pg_dump and psql here use the socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB} && pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
       timeout: 5s
       retries: 6
@@ -1397,7 +1401,11 @@ services:
     logging: *default-logging
     stop_grace_period: 30s
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      # Both TCP and the socket. On a new volume the image first runs a socket-only server to initialise, then stops
+      # it and starts the real one: a socket check alone called that first server healthy, and a pg_dump in the gap
+      # failed ("No such file or directory"; Workforce issue 504). The real server can answer on TCP ~0.1 s before
+      # its socket, so TCP alone is not enough either: pg_dump and psql here use the socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB} && pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
       timeout: 5s
       retries: 6
