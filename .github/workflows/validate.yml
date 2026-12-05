@@ -18,6 +18,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Static validation (bash -n, python, docker compose config, shellcheck)
         run: ./bin/ci-validate.sh
+      # Workforce issue 548: a first install runs the playbook on Ubuntu's own ansible-core, which rejected
+      # an apostrophe in a shell comment. Nothing else here loads the playbook.
+      - name: The playbook loads on Ubuntu 24.04's ansible-core
+        run: ./bin/tests/ansible-syntax-ubuntu.sh
       # The helper runs in the backup container, so its self-test runs there too: alpine, busybox,
       # as root, which is also what proves the mailbox's modes for the app's uid 999.
       - name: The server-actions self-test on alpine with busybox

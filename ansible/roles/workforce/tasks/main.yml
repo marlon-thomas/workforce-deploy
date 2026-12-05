@@ -87,7 +87,7 @@
     fi
     if [ ! -e secrets/ai_api_key ]; then : > secrets/ai_api_key; made="$made api"; fi
     if [ ! -e secrets/feedback_github_key ]; then : > secrets/feedback_github_key; made="$made feedback"; fi
-    # health_db_password: the health watch's read-only database role (Workforce issue 447; health-db-init).
+    # health_db_password: the read-only database role of the health watch (Workforce issue 447; health-db-init).
     for f in mail_admin_password mail_db_password mail_lookup_key webmail_oidc_secret webmail_des_key health_db_password; do
       if [ ! -s "secrets/$f" ]; then openssl rand -hex 24 | tr -d '\n' > "secrets/$f"; made="$made $f"; fi
     done
