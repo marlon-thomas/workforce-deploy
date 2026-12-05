@@ -279,7 +279,7 @@ run_ansible_site() {
     || fail "ansible-playbook is not available and could not be installed."
   export ANSIBLE_COLLECTIONS_PATH="${HOME}/.ansible/collections"
   if ! ansible-galaxy collection list community.docker >/dev/null 2>&1; then
-    ansible-galaxy collection install community.general community.docker ansible.posix --quiet
+    ansible-galaxy collection install community.general community.docker ansible.posix >/dev/null
   fi
 
   # Pull ALL stack images here, with live progress bars in the terminal —
