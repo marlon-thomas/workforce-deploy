@@ -528,5 +528,87 @@ check "the api and the worker tell the mail server where to report" "$(grep -c '
 for f in "$REPO"/gateway/Caddyfile "$REPO"/gateway/Caddyfile.duckdns "$REPO"/gateway/Caddyfile.localca; do
   check "$(basename "$f"): the reports' address isn't reachable from outside" "$(grep -c 'respond /api/public/mail/\* 404' "$f")" 1
 done
+# Review of Workforce issue 554: the first administrator's password leaves the blueprint file once it is applied (the
+# file is readable by every account on the host). The role's own regexp, on a plain rendering of the template (the
+# forms bin/check-identity-templates.py allows) with and without a password: it takes out that line and nothing else,
+# leaving what update.sh renders.
+SCRUB_OUT="$(python3 -I - "$REPO/ansible/roles/authentik/tasks/main.yml" "$T" <<'SCRUB'
+import re
+import sys
+from pathlib import Path
+
+PW = "Fictitious-Admin-Pass-0123"
+role = open(sys.argv[1], encoding="utf-8").read()
+tpl = Path(sys.argv[2])
+tasks = re.split(r"\n(?=- name: )", role)
+names = [re.match(r"- name: (.*)", s).group(1) if s.startswith("- name: ") else "" for s in tasks]
+if "blueprint applied" not in names or "first administrator password out of the applied blueprint" not in names:
+    print("tasks missing")
+    sys.exit(0)
+i_apply = names.index("blueprint applied")
+i_scrub = names.index("first administrator password out of the applied blueprint")
+scrub = tasks[i_scrub]
+print("after-apply", i_scrub == i_apply + 1)
+print("lineinfile", "ansible.builtin.lineinfile:" in scrub and "\n    state: absent\n" in scrub
+      and "\n    path: /opt/workforce-deploy/blueprints/workforce-app.yaml\n" in scrub)
+print("no_log", "\n  no_log: true" in scrub)
+m = re.search(r"\n    regexp: '([^']*)'\n", scrub)
+if not m:
+    print("regexp none")
+    sys.exit(0)
+rx = re.compile(m.group(1))
+
+
+def render(path, password, indent=0):
+    """As Ansible's template module renders it: block tags on lines of their own vanish (trim_blocks), includes are
+    indented by their filter, and every value is a plain placeholder."""
+    out, skip, ind = [], [], indent
+    for line in path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        mi = re.fullmatch(r"\{% if ([a-z_]+) \| default\(''\) \| length (> 0|== 0) %\}", s)
+        if mi:
+            empty = mi.group(1) == "ak_admin_password" and not password
+            skip.append(empty if mi.group(2) == "> 0" else not empty)
+            continue
+        if s == "{% else %}":
+            skip[-1] = not skip[-1]
+            continue
+        if s == "{% endif %}":
+            skip.pop()
+            continue
+        mf = re.fullmatch(r"\{% filter indent\((\d+), true\) %\}", s)
+        if mf:
+            ind = indent + int(mf.group(1))
+            continue
+        if s == "{% endfilter %}":
+            ind = indent
+            continue
+        mn = re.fullmatch(r"\{% include '([^']+)' %\}", s)
+        if mn:
+            if not any(skip):
+                out += render(path.parent / mn.group(1), password, ind)
+            continue
+        if re.fullmatch(r"\{% (for .*|endfor) %\}", s) or any(skip):
+            continue
+        line = line.replace("{{ ak_admin_password }}", PW)
+        line = re.sub(r"\{\{ ([a-z_]+) \}\}", r"value-of-\1", line)
+        out.append((" " * ind + line) if line else line)
+    return out
+
+
+with_pw, without_pw = render(tpl, True), render(tpl, False)
+hits = [line for line in with_pw if rx.search(line)]
+kept = [line for line in with_pw if not rx.search(line)]
+print("hits", len(hits), int(bool(hits) and PW in hits[0]))
+print("no-pw-left", int(not any(PW in line for line in kept)))
+print("same-as-update", kept == without_pw)
+SCRUB
+)"
+check "554: a task takes the password out right after the blueprint is applied" "$(printf '%s\n' "$SCRUB_OUT" | grep -c '^after-apply True$')" 1
+check "554: it removes lines from that file" "$(printf '%s\n' "$SCRUB_OUT" | grep -c '^lineinfile True$')" 1
+check "554: it logs nothing" "$(printf '%s\n' "$SCRUB_OUT" | grep -c '^no_log True$')" 1
+check "554: its pattern matches the password line and nothing else" "$(printf '%s\n' "$SCRUB_OUT" | grep '^hits ')" "hits 1 1"
+check "554: no password is left after it" "$(printf '%s\n' "$SCRUB_OUT" | grep '^no-pw-left ')" "no-pw-left 1"
+check "554: what is left is what update.sh renders" "$(printf '%s\n' "$SCRUB_OUT" | grep '^same-as-update ')" "same-as-update True"
 echo "gateway and converge self-test: ${PASS} passed, ${FAILN} failed"
 [ "$FAILN" -eq 0 ] && [ "$PY_RC" -eq 0 ]

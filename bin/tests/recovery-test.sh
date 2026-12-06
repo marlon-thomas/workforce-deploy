@@ -247,6 +247,7 @@ for t in "Generate the web-push VAPID keypair" "Create the AI assistant secrets"
   bash "$WORK/task.sh" > /dev/null 2>"$WORK/task.err" || bad "task failed: $t: $(cat "$WORK/task.err")"
 done
 printf 'x' > "$D/secrets/initial-admin-password"; printf 'x' > "$D/secrets/backup_ssh_key"
+printf 'x' > "$D/secrets/initial-admin-password.earlier-try.Ab12Cd"
 task_shell "Secret files readable" "$D" > "$WORK/task.sh"; bash "$WORK/task.sh"
 for f in ai_credential_key ai_api_key feedback_github_key mail_admin_password mail_db_password mail_lookup_key \
          mail_relay_password webmail_oidc_secret webmail_des_key push_vapid_public push_vapid_private; do
@@ -254,6 +255,7 @@ for f in ai_credential_key ai_api_key feedback_github_key mail_admin_password ma
 done
 check "the secrets folder stays closed" "$(mode_of "$D/secrets")" 700
 check "the admin password stays owner-only" "$(mode_of "$D/secrets/initial-admin-password")" 400
+check "one an earlier try generated, set aside, stays owner-only" "$(mode_of "$D/secrets/initial-admin-password.earlier-try.Ab12Cd")" 400
 check "the backup ssh key stays owner-only" "$(mode_of "$D/secrets/backup_ssh_key")" 600
 # Every run, not just the first: a resume with these present, and the values don't change.
 BEFORE="$(cat "$D"/secrets/ai_credential_key "$D"/secrets/mail_db_password "$D"/secrets/push_vapid_private | sha256sum)"

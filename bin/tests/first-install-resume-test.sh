@@ -141,6 +141,18 @@ never_in "no password on any command line" "$REC" "$FAKE_CALLS"
 never_in "no relay password on any command line" "$RELAY_PW" "$FAKE_CALLS"
 never_in "the install logs hold no admin password" "$REC" "$B/logs"
 never_in "the vars file is gone" "$REC" "$WORK/tmp"
+check "554 resume: no file outside secrets/ holds the password" "$(grep -rlF --exclude-dir=secrets -- "$REC" "$B" | wc -l | tr -d ' ')" 0
+check "554 resume: the install has finished, so nothing is pending" "$([ -e "$B/secrets/first-admin-pending" ] && echo pending || echo none)" none
+
+# --- run again once installed: the record is the operator's now, and is never handed to the playbook (the blueprint
+# file it renders is readable on the host; review of issue 554). A random value goes instead, which `admin` never gets.
+rm -f "$SENT"/vars-*.json; : > "$FAKE_CALLS"
+install_in "$B" /dev/null "$WORK/out2b"; rc=$?
+check "installed, run again: succeeds" "$rc" 0
+GOT="$(json_get "$SENT/vars-1.json" ak_admin_password)"
+check "installed, run again: the playbook doesn't get the record" "$([ -n "$GOT" ] && [ "$GOT" != "$REC" ] && echo random)" random
+same "installed, run again: admin keeps its password" "$(cat "$SENT/admin-made-with")" "$REC"
+contains "installed, run again: it still says where the record is" "$(cat "$WORK/out2b")" "cat ./secrets/initial-admin-password"
 
 # ------------------------------------------------------------------ fails before the blueprint made admin
 B="$WORK/before"; make_bundle "$B"; reset_run
@@ -164,6 +176,17 @@ check "clean install: the summary shows it once" "$(grep -cF -- "$REC" "$WORK/ou
 check "clean install: the file isn't written again after the playbook" "$(stat -c %i "$B/secrets/initial-admin-password")" "$(cat "$SENT/record-inode")"
 check "clean install: owner-read-only" "$(mode_of "$B/secrets/initial-admin-password")" 400
 check "clean install: no warning about the record" "$(grep -c 'WARNING' "$WORK/out5")" 0
+check "clean install: nothing pending once it has converged" "$([ -e "$B/secrets/first-admin-pending" ] && echo pending || echo none)" none
+rm -f "$SENT"/vars-*.json
+install_in "$B" /dev/null "$WORK/out5b"; rc=$?
+check "clean install, run again: succeeds" "$rc" 0
+GOT="$(json_get "$SENT/vars-1.json" ak_admin_password)"
+check "clean install, run again: the playbook doesn't get the record" "$([ -n "$GOT" ] && [ "$GOT" != "$REC" ] && echo random)" random
+# Installed before the pending note existed: a record, .env, no note. The same: the record stays out of the playbook.
+rm -f "$SENT"/vars-*.json "$B/secrets/first-admin-pending"
+install_in "$B" /dev/null "$WORK/out5c"; rc=$?
+GOT="$(json_get "$SENT/vars-1.json" ak_admin_password)"
+check "installed before this change, run again: the playbook doesn't get the record" "$([ "$rc" -eq 0 ] && [ -n "$GOT" ] && [ "$GOT" != "$REC" ] && echo random)" random
 check "the summary never writes the record" "$(sed -n '/^# -* summary/,$p' "$REPO/bin/install.sh" | grep -c '> *secrets/initial-admin-password\|> *"\$ADMIN_RECORD"')" 0
 
 # ------------------------------------------------------------------ an earlier try saved one and stopped before .env
@@ -184,6 +207,66 @@ check "typed: no password file" "$([ -e "$B/secrets/initial-admin-password" ] &&
 same "typed: the playbook gets the typed one" "$(json_get "$SENT/vars-1.json" ak_admin_password)" "$TYPED_PW"
 never_in "typed: never shown" "$TYPED_PW" "$WORK/out7"
 check "552 typed, no relay: .env says so" "$(cd "$B" && grep -c "^SMTP_HOST=''\$" .env)" 1
+
+# ------------------------------------------------------------------ a typed password, and the install stops before admin is made
+B="$WORK/typed-stop"; make_bundle "$B"; reset_run
+touch "$SENT/fail-before-blueprint"
+install_in "$B" "$WORK/answers-typed" "$WORK/out9"; rc=$?
+check "typed, stopped: the first try fails" "$rc" 1
+contains "typed, stopped: it says the resume asks again" "$(cat "$WORK/out9")" "resuming asks for it again"
+check "typed, stopped: nothing points at a record" "$(grep -c 'kept in secrets/initial-admin-password' "$WORK/out9")" 0
+check "typed, stopped: still no password file" "$([ -e "$B/secrets/initial-admin-password" ] && echo there || echo none)" none
+# Without a terminal the resume can't ask: it stops before anything runs, rather than make admin with a guess.
+: > "$FAKE_CALLS"
+install_in "$B" /dev/null "$WORK/out10"; rc=$?
+check "typed, resumed with no answers: stops" "$rc" 1
+contains "typed, resumed with no answers: says to run it in a terminal" "$(cat "$WORK/out10")" "in a terminal"
+check "typed, resumed with no answers: the playbook didn't run" "$(grep -c '^ansible-playbook' "$FAKE_CALLS")" 0
+# Typed again: admin is made with it.
+printf '%s\n%s\n' "$TYPED_PW" "$TYPED_PW" > "$WORK/answers-again"
+rm -f "$SENT"/vars-*.json
+install_in "$B" "$WORK/answers-again" "$WORK/out11"; rc=$?
+check "typed, resumed: succeeds" "$rc" 0
+same "554: admin is made with the password typed again" "$(cat "$SENT/admin-made-with")" "$TYPED_PW"
+contains "typed, resumed: says to sign in with it" "$(cat "$WORK/out11")" "the administrator password you typed"
+never_in "typed, resumed: never shown" "$TYPED_PW" "$WORK/out9" "$WORK/out10" "$WORK/out11" "$FAKE_CALLS" "$B/logs"
+check "typed, resumed: never saved" "$([ -e "$B/secrets/initial-admin-password" ] && echo there || echo none)" none
+check "typed, resumed: nothing pending after" "$([ -e "$B/secrets/first-admin-pending" ] && echo pending || echo none)" none
+# Once installed, a run again asks nothing.
+rm -f "$SENT"/vars-*.json
+install_in "$B" /dev/null "$WORK/out12"; rc=$?
+check "typed, installed, run again: asks nothing and succeeds" "$rc" 0
+
+# --- the same, but Enter at the resume: one is generated and saved, and that is the one admin gets
+B="$WORK/typed-enter"; make_bundle "$B"; reset_run
+touch "$SENT/fail-before-blueprint"
+install_in "$B" "$WORK/answers-typed" "$WORK/out13"
+printf '\n' > "$WORK/answers-enter"
+install_in "$B" "$WORK/answers-enter" "$WORK/out14"; rc=$?
+check "typed, Enter at the resume: succeeds" "$rc" 0
+REC="$(cat "$B/secrets/initial-admin-password" 2>/dev/null)"; REC="${REC%$'\n'}"
+same "typed, Enter at the resume: admin has the one saved" "$(cat "$SENT/admin-made-with")" "$REC"
+contains "typed, Enter at the resume: says where it is" "$(cat "$WORK/out14")" "cat ./secrets/initial-admin-password"
+never_in "typed, Enter at the resume: never shown" "$REC" "$WORK/out14"
+
+# --- an earlier try generated one, this one types its own and stops before admin is made
+B="$WORK/earlier-typed"; make_bundle "$B"; reset_run
+EARLIER="fictitious-earlier-$$-9876543210"
+printf '%s\n' "$EARLIER" > "$B/secrets/initial-admin-password"; chmod 400 "$B/secrets/initial-admin-password"
+printf 'generated\n' > "$B/secrets/first-admin-pending"
+touch "$SENT/fail-before-blueprint"
+install_in "$B" "$WORK/answers-typed" "$WORK/out15"; rc=$?
+check "earlier, then typed: the first try fails" "$rc" 1
+ASIDE="$(find "$B/secrets" -maxdepth 1 -name 'initial-admin-password.earlier-try.*' | head -1)"
+same "earlier, then typed: the earlier record is set aside, not removed" "$([ -n "$ASIDE" ] && cat "$ASIDE")" "$EARLIER"
+check "earlier, then typed: still owner-read-only" "$([ -n "$ASIDE" ] && mode_of "$ASIDE")" 400
+check "earlier, then typed: nothing left under the record's name" "$([ -e "$B/secrets/initial-admin-password" ] && echo there || echo none)" none
+contains "earlier, then typed: and it says where" "$(cat "$WORK/out15")" "initial-admin-password.earlier-try."
+contains "earlier, then typed: the resume will ask" "$(cat "$WORK/out15")" "resuming asks for it again"
+install_in "$B" "$WORK/answers-again" "$WORK/out16"; rc=$?
+check "earlier, then typed, resumed: succeeds" "$rc" 0
+same "earlier, then typed, resumed: admin gets the typed one, not the earlier one" "$(cat "$SENT/admin-made-with")" "$TYPED_PW"
+check "earlier, then typed, resumed: nothing calls the earlier one the password" "$(grep -c 'cat ./secrets/initial-admin-password' "$WORK/out16")" 0
 
 # ------------------------------------------------------------------ an environment file's value .env can't quote
 B="$WORK/envfile"; make_bundle "$B" "SMTP_HOST=mailpit" "SMTP_PORT=1025" "SMTP_PASSWORD=\"it's-fictitious\""; reset_run

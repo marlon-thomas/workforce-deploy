@@ -191,7 +191,7 @@ fi
 # (Workforce ADR-0026), or this one's from before its key was changed. There's no telling which, so the
 # file goes, and the words allow for both. Settled now, as nothing that can fail below should skip it.
 if [ "$OIDC_KEY_CHANGED" -eq 1 ] && [ "$CONFIG_RESTORED" -eq 0 ]; then
-  rm -f secrets/initial-admin-password
+  rm -f secrets/initial-admin-password secrets/initial-admin-password.earlier-try.*
   cat <<'WORDS'
 
 Signing in after this restore:

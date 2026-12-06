@@ -101,13 +101,20 @@ defeat `-rs`. The password then surfaces in exactly three places, in order:
 **Housekeeping:** move the password to your password manager, then delete the
 file (`rm /opt/workforce-deploy/secrets/initial-admin-password`).
 
-**Resumes** (`already configured (.env exists) — resuming…`) never re-prompt
-and never change the admin password; the blueprint's user entry is
-`state: created`, so a running install can't overwrite it. A first install that
-generated the password and stopped part-way never showed it: the resume uses the
-one in that file, and tells you to read it there. If you picked your
-own password at first install, none of the above files exist — the password is
-whatever you typed then.
+**Resumes** (`already configured (.env exists) — resuming…`) never change the
+admin password; the blueprint's user entry is `state: created`, so a running
+install can't overwrite it. A first install that stopped part-way, before the
+playbook finished, never showed its password: the resume uses the generated one
+in that file, and tells you to read it there. If you typed your own, it is
+never saved, so that resume asks you for it again (or generates one if you
+press Enter). Once an install has finished, a resume never uses that file
+again, and the sign-in server's blueprint file
+(`blueprints/workforce-app.yaml`, readable by every account on the server)
+holds the password only until it has been applied. If you picked your own
+password at first install, none of the above files exist — the password is
+whatever you typed then. If an earlier try left a generated password and you
+then typed your own, the earlier one is set aside as
+`secrets/initial-admin-password.earlier-try.*`; delete it once you can sign in.
 
 **Lost it anyway?** Use "Forgot your password?" on the sign-in page: from the
 version that includes it, the link goes to the recovery email below, as long as that is outside

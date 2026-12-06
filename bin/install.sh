@@ -148,6 +148,69 @@ admin_record_read() {    # VAR — VAR set to the saved password; false when the
   [ "${#__pw}" -ge 16 ] || return 1
   printf -v "$1" '%s' "$__pw"
 }
+# A first install that hasn't made `admin` yet, and how its password was chosen: ADMIN_PENDING says "generated" or
+# "typed" from question 3 until the playbook has converged (it makes `admin` on the way), then it is removed. Only
+# while it is there does a resume need the first password: the record is used, or a typed one is asked for again (it
+# is never saved). After that a resume hands the playbook a random value that is never used, never the record: the
+# blueprint the playbook renders is readable by every account on the host (review of issue 554). Not secret.
+ADMIN_PENDING=secrets/first-admin-pending
+admin_pending() {        # prints generated, typed, or nothing
+  local __how=""
+  if [ -f "$ADMIN_PENDING" ]; then IFS= read -r __how < "$ADMIN_PENDING" || true; fi
+  printf '%s' "$__how"
+}
+# ask_admin_password PROMPT — ADMIN_PASSWORD and GENERATED_ADMIN set, and ADMIN_PENDING says which. Enter generates
+# one, or takes the one an earlier try generated, saved before anything uses it; a typed one is asked twice and never
+# saved. A record an earlier try left is set aside then, never removed: if .env was deleted after a full install, it
+# may hold the only copy of the password `admin` really has. False when the answers ran out (no terminal).
+ask_admin_password() {
+  local __again="" __aside=""
+  printf '%s' "$1"
+  read -rs ADMIN_PASSWORD || [ -n "${ADMIN_PASSWORD}" ] || { echo ""; return 1; }
+  echo ""
+  # Review of the controller bundle (finding 1): wrong tries at this account lock only the address they come from
+  # (its name is public, so a lock by account alone let anyone keep it locked). Its password must therefore be too
+  # long to guess from many addresses: at least 16 characters.
+  while [ -n "${ADMIN_PASSWORD}" ] && [ "${#ADMIN_PASSWORD}" -lt 16 ]; do
+    printf '     At least 16 characters, please (Enter = generate one): '
+    read -rs ADMIN_PASSWORD || [ -n "${ADMIN_PASSWORD}" ] || { echo ""; return 1; }
+    echo ""
+  done
+  # Called after ||, so errexit is off in here: every step that matters says so itself.
+  mkdir -p "${ADMIN_PENDING%/*}" || fail "Couldn't make the secrets/ folder, so the install stopped here."
+  if [ -z "${ADMIN_PASSWORD}" ]; then
+    # Saved before anything uses it (Workforce issue 554). One an earlier try saved is used again: that try may
+    # already have made `admin` with it.
+    if admin_record_read ADMIN_PASSWORD; then
+      say "Using the password generated for the earlier try, kept in secrets/initial-admin-password."
+    else
+      ADMIN_PASSWORD="$(openssl rand -base64 18)"
+      admin_record_write "$ADMIN_PASSWORD" || fail "Couldn't save the generated administrator password in secrets/, so the
+     install stopped here. Check that $(id -un) owns secrets/ and can write there, then run ${RESUME_CMD}."
+    fi
+    GENERATED_ADMIN=1
+    printf 'generated\n' > "$ADMIN_PENDING" || fail "Couldn't write ${ADMIN_PENDING}, so the install stopped here."
+  else
+    while :; do
+      printf '     Confirm the administrator password: '
+      read -rs __again || [ -n "$__again" ] || { echo ""; ADMIN_PASSWORD=""; return 1; }
+      echo ""
+      [ "${ADMIN_PASSWORD}" = "${__again}" ] && break
+      printf '     Passwords did not match — enter again (Ctrl+C to exit).\n'
+    done
+    GENERATED_ADMIN=0
+    printf 'typed\n' > "$ADMIN_PENDING" || fail "Couldn't write ${ADMIN_PENDING}, so the install stopped here."
+    if [ -e "$ADMIN_RECORD" ]; then
+      # Out of the way, so that nothing calls it the generated one: the resume, its summary, or a failed converge.
+      __aside="$(mktemp "${ADMIN_RECORD}.earlier-try.XXXXXX")" && mv -f "$ADMIN_RECORD" "$__aside" \
+        || fail "Couldn't set secrets/initial-admin-password aside, so the install stopped here. Check that $(id -un)
+     owns secrets/, then run ${RESUME_CMD}."
+      warn "secrets/initial-admin-password held a password generated for an earlier try, not the one you typed, so it
+     is now ${__aside}. If this server was installed before, admin may still have that one.
+     Once you can sign in with yours, delete that file."
+    fi
+  fi
+}
 
 # ============================================================ helpers
 
@@ -527,15 +590,21 @@ INV
   if [ "$ANSIBLE_RC" -ne 0 ]; then
     FAILED_TASK="$(awk '/^TASK \[/ { t = $0 } /^(fatal|failed):|FAILED!/ { f = t } END { print f }' "$INSTALL_LOG")"
     ADMIN_WORDS=""
-    [ ! -s "$ADMIN_RECORD" ] || ADMIN_WORDS="
+    case "$(admin_pending)" in
+      generated) [ ! -s "$ADMIN_RECORD" ] || ADMIN_WORDS="
      The administrator password generated at install is kept in secrets/initial-admin-password,
-     and resuming uses that same one."
+     and resuming uses that same one." ;;
+      typed) ADMIN_WORDS="
+     The administrator password you typed is not kept anywhere: resuming asks for it again." ;;
+    esac
     fail "The platform did not converge (ansible exit ${ANSIBLE_RC}).
      Failed task : ${FAILED_TASK:-unknown — see the log}
      Full log    : $(pwd)/${INSTALL_LOG}
      Fix the cause, then resume (safe — already-converged steps are skipped):
        cd $(pwd) && ${RESUME_CMD}${ADMIN_WORDS}"
   fi
+  # Converged, so the sign-in server has `admin`: no resume needs the first password from here on.
+  rm -f "$ADMIN_PENDING"
   # The playbook applies this too. Here as well, so that whatever made a secret, it ends readable.
   # A file this account can't change shouldn't stop an install: the doctor's "app secrets" row names it.
   secret_modes || warn "Some secret files' modes couldn't be set; ./bin/doctor.sh will say if it matters."
@@ -873,13 +942,26 @@ if [ -f .env ]; then
     # And the sign-in limits' settings (Workforce issue 462, contract R.3 and R.4).
     SIL_PROBLEM="$(sign_in_limits_problem)"
     [ -z "$SIL_PROBLEM" ] || { echo "$SIL_PROBLEM (RUNBOOK §7a). Nothing was changed."; exit 1; }
+    # ADMIN_PASSWORD for the playbook. The blueprint's user entry is state:created: it only applies to a NEW user
+    # and never reverts an existing admin password. While the first install hasn't made `admin` (ADMIN_PENDING),
+    # its password is needed: the one it generated and saved (Workforce issue 554), or the one typed, asked for
+    # again, before anything else here. Otherwise a random value, which a server already installed never uses:
+    # never the record, which would end up in the blueprint file (review of issue 554). Not shown here.
+    RESUME_ASKED=0
+    case "$(admin_pending)" in
+      "") ADMIN_PASSWORD="$(openssl rand -base64 18)" ;;
+      *)
+        if [ "$(admin_pending)" != generated ] || ! admin_record_read ADMIN_PASSWORD; then
+          say "This server's first install stopped before it finished, and the administrator password chosen for it
+    isn't kept here (one you type never is). Type it again: if that install stopped before it made the administrator,
+    this is the password the administrator gets. If it got further, the one chosen then stays, whatever you answer."
+          ask_admin_password "     Administrator password (Enter = generate one instead): " \
+            || fail "No answer to the administrator password question, so nothing was changed. Run ${RESUME_CMD} in a terminal."
+          RESUME_ASKED=1
+        fi ;;
+    esac
     preflight_network
     preflight_and_pull
-    # ADMIN_PASSWORD for the playbook. The blueprint's user entry is state:created: it only applies to a NEW user
-    # and never reverts an existing admin password. A first install that generated one and stopped part-way
-    # saved it (admin_record_write), and that one is used, whether or not `admin` was made before it stopped
-    # (Workforce issue 554). Otherwise a random value, which a server already installed never uses. Not shown here.
-    admin_record_read ADMIN_PASSWORD || ADMIN_PASSWORD="$(openssl rand -base64 18)"
     run_ansible_site
     # doctor exits non-zero only on FAIL rows (WARN rows never count), so a
     # red health check is a failed install, not a footnote.
@@ -889,12 +971,15 @@ if [ -f .env ]; then
     ./bin/doctor.sh $DOCTOR_ARGS || fail "Health check failed after converging — see the FAIL rows above.
      Resume after fixing: cd $(pwd) && ${RESUME_CMD}"
     echo ""
-    # Resume never re-prompts and never changes the admin password; if the
-    # original was auto-generated it lives in the recoverable file (#15). Where it is, never what it is: a
-    # first install that stopped part-way never showed it, and the file is how to read it (issue 554).
+    # Resume never changes the admin password, and asks for it only when a first install stopped before it made
+    # `admin` with a typed one; if the original was auto-generated it lives in the recoverable file (#15). Where it
+    # is, never what it is: a first install that stopped part-way never showed it, and the file is how to read it
+    # (issue 554).
     [ -f secrets/initial-admin-password ] && \
       echo "  (the administrator password generated at install, unless you changed it: cat ./secrets/initial-admin-password;
    store it somewhere safe, then delete that file)"
+    [ "${RESUME_ASKED}" -eq 1 ] && [ "${GENERATED_ADMIN:-1}" -eq 0 ] && \
+      echo "  (sign in as admin with the administrator password you typed)"
     echo "Re-run ./bin/update.sh <version> to change versions."
     exit 0
   fi
@@ -996,43 +1081,8 @@ fi
 ENTER_WORDS="generate a strong one"
 admin_record_read EARLIER_ADMIN && ENTER_WORDS="the one generated for an earlier try"
 unset EARLIER_ADMIN
-printf '3/6  Pick a password for the first administrator (Enter = %s): ' "$ENTER_WORDS"
-read -rs ADMIN_PASSWORD
-echo ""
-# Review of the controller bundle (finding 1): wrong tries at this account lock only the address they come from
-# (its name is public, so a lock by account alone let anyone keep it locked). Its password must therefore be too
-# long to guess from many addresses: at least 16 characters.
-while [ -n "${ADMIN_PASSWORD}" ] && [ "${#ADMIN_PASSWORD}" -lt 16 ]; do
-  printf '     At least 16 characters, please (Enter = generate one): '
-  read -rs ADMIN_PASSWORD
-  echo ""
-done
-if [ -z "${ADMIN_PASSWORD}" ]; then
-  # Saved before anything uses it (Workforce issue 554). One an earlier try saved is used again: that try may
-  # already have made `admin` with it.
-  if admin_record_read ADMIN_PASSWORD; then
-    say "Using the password generated for the earlier try, kept in secrets/initial-admin-password."
-  else
-    ADMIN_PASSWORD="$(openssl rand -base64 18)"
-    admin_record_write "$ADMIN_PASSWORD" || fail "Couldn't save the generated administrator password in secrets/, so nothing
-     was installed. Check that $(id -un) owns secrets/ and can write there, then run ${RESUME_CMD}."
-  fi
-  GENERATED_ADMIN=1
-else
-  GENERATED_ADMIN=0
-  while :; do
-    printf '     Confirm the administrator password: '
-    read -rs ADMIN_PASSWORD2
-    echo ""
-    [ "${ADMIN_PASSWORD}" = "${ADMIN_PASSWORD2}" ] && break
-    printf '     Passwords did not match — enter again (Ctrl+C to exit).\n'
-  done
-  unset ADMIN_PASSWORD2
-  # Never removed here: if .env was deleted after a full install, that file may hold the only copy of the password
-  # `admin` really has (the blueprint never changes it).
-  [ ! -e "$ADMIN_RECORD" ] || warn "secrets/initial-admin-password holds a password generated for an earlier try, not the one
-     you typed. Once the install is done and you can sign in with yours, delete that file."
-fi
+ask_admin_password "3/6  Pick a password for the first administrator (Enter = ${ENTER_WORDS}): " \
+  || fail "No answer to the administrator password question, so nothing was installed. Run ${RESUME_CMD} in a terminal."
 ask_recovery_email
 
 ask_backup_target || fail "No answer to the off-site backup question, so nothing was saved. Run me again."

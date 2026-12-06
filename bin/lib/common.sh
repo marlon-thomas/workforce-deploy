@@ -156,8 +156,10 @@ secret_modes() {
     find secrets/tls -maxdepth 1 -type f -exec chmod 644 {} +
   fi
   # backup_ssh_key is for ssh in the backup container, which refuses a key anyone else could read.
-  find secrets -maxdepth 1 -type f ! -name initial-admin-password ! -name backup_ssh_key ! -name '.recover*' -exec chmod 644 {} +
-  [ -e secrets/initial-admin-password ] && chmod 400 secrets/initial-admin-password
+  # The first administrator's password, and any an earlier try generated (install.sh sets those aside as
+  # initial-admin-password.earlier-try.*), stay owner-read-only.
+  find secrets -maxdepth 1 -type f ! -name 'initial-admin-password*' ! -name backup_ssh_key ! -name '.recover*' -exec chmod 644 {} +
+  find secrets -maxdepth 1 -type f -name 'initial-admin-password*' -exec chmod 400 {} +
   [ -e secrets/backup_ssh_key ] && chmod 600 secrets/backup_ssh_key
   return 0
 }

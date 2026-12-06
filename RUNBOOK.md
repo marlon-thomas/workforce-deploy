@@ -119,7 +119,8 @@ sign-in server, and finishes with a green/red health table.
 
 The answers go into `.env` (mode 600) as soon as they are all in, so if the install stops after
 that, running it again carries on with them and asks nothing. A generated administrator password
-is saved in `secrets/initial-admin-password` before anything uses it, for the same reason (README,
+is saved in `secrets/initial-admin-password` before anything uses it, for the same reason; a password
+you typed is never saved, so a resume of an install that stopped part-way asks for it again (README,
 "The first administrator password").
 
 ### Replacing the GitHub token

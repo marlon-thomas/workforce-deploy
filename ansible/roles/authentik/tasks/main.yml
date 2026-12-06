@@ -139,6 +139,20 @@
   environment:
     DOCKER_HOST: "unix:///run/user/{{ ak_su_uid.stdout }}/docker.sock"
 
+# The first administrator's password is needed in the blueprint only until it has been applied: its user entry is
+# state: created, so authentik never reads it again. The file is readable by every account on the host (the
+# containers' own users must read it), so the line goes now, leaving exactly what update.sh renders. The containers
+# keep the copy they mounted, which no other account on the host can reach (review of Workforce issue 554).
+- name: first administrator password out of the applied blueprint
+  ansible.builtin.lineinfile:
+    path: /opt/workforce-deploy/blueprints/workforce-app.yaml
+    regexp: '^      password: '
+    state: absent
+    owner: "{{ service_user }}"
+    group: "{{ service_user }}"
+    mode: "0644"
+  no_log: true   # the line it removes is the password
+
 - name: webmail blueprint applied
   ansible.builtin.command: >-
     docker exec -w / workforce-deploy-authentik-server-1
