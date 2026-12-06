@@ -501,6 +501,11 @@ for t in workforce-app webmail-app; do
   check "$t: no refresh tokens (no offline_access scope)" \
     "$(grep -v '^ *#' "$REPO/ansible/roles/authentik/templates/$t.yaml.j2" | grep -c 'offline_access')" 0
 done
+# Workforce issue 556: a provider a blueprint creates has no grant types, so it must name the ones its app uses.
+check "workforce-app: the provider allows the authorization-code grant, and only that" \
+  "$(grep -c '^      grant_types: \[authorization_code\]$' "$REPO/ansible/roles/authentik/templates/workforce-app.yaml.j2")" 1
+check "webmail-app: the provider allows the authorization-code grant" \
+  "$(grep -c '^      grant_types: \[authorization_code[],]' "$REPO/ansible/roles/authentik/templates/webmail-app.yaml.j2")" 1
 # Issue 299: the emergency administrator can't remove its own app on authentik's page: the delete button is hidden there.
 check "authentik's MFA page offers no delete" "$(grep -c '^ak-user-settings-mfa ak-forms-delete-bulk' "$REPO/branding/authentik-custom.css")" 1
 # Issue 290: the sign-in page with "Send a new code": authentik's own page, extended, from its custom-template folder.
