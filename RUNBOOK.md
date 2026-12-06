@@ -13,9 +13,10 @@ Takes a fresh Ubuntu 24.04 VPS from zero to `https://workforce.<your-domain>` in
   if your provider has a separate cloud-firewall panel, open 22/80/443 there too.
   Never open **8443** (the appliance controller's page): it is published on the server's loopback address only and
   reached through SSH (§6b).
-- A **GitHub personal access token** with `read:packages` scope (classic tokens:
-  Settings → Developer settings → Tokens (classic)). The container images are in a
-  private GHCR registry until licensing ships; the server needs this token once.
+- A **GitHub personal access token** with `read:packages` scope only, and an expiry date (classic
+  tokens: Settings → Developer settings → Tokens (classic)). The container images are in a
+  private GHCR registry until licensing ships; the server keeps the token to fetch updates
+  ("Replacing the GitHub token" below).
 
 ## 1. Create the server + open the cloud firewall (web forms only)
 
@@ -115,6 +116,19 @@ Then it opens the firewall, generates all secrets, checks that the release is si
 Workforce release key and pulls the application image by that signed digest (see "Release
 signatures" below; the token from item 3 authorises the pull), starts the stack, connects the
 sign-in server, and finishes with a green/red health table.
+
+### Replacing the GitHub token
+
+The installer logs the service user in to the image registry with the token you give it, and Docker
+keeps that login in `/home/workforce_app_sa/.docker/config.json`. Docker then warns that the
+credentials are stored unencrypted: the token is only base64-encoded there, but the file is mode 600,
+so only `workforce_app_sa` and root can read it, as with `secrets/`. A credential helper would need a
+desktop keyring or a GPG key that a person unlocks, and updates fetch images with nobody there. So the
+token gets `read:packages` and nothing else, and an expiry date. Before it expires:
+
+1. On GitHub, make a new token (classic) with `read:packages` only and an expiry date.
+2. On the server, as `workforce_app_sa`: `docker login ghcr.io -u <github-user>`, and paste the new token.
+3. On GitHub, delete the old token.
 
 ### Release signatures
 

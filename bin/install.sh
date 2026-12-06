@@ -520,6 +520,20 @@ registry_login() {
     docker login ghcr.io -u "$1" --password-stdin
 }
 
+# registry_login_note — after a login: Docker's warning about unencrypted credentials, in plain words (Workforce
+# issue 550). A credential helper needs a desktop keyring or a GPG key to unlock, which a server updating itself
+# unattended doesn't have, so the token stays in the file, closed to everyone but its owner.
+registry_login_note() {
+  local cfg="/home/${SERVICE_USER}/.docker/config.json"
+  chmod 600 "$cfg" 2>/dev/null || true
+  echo "   About Docker's warning that the credentials are stored unencrypted: that's expected here."
+  echo "   What it keeps is the GitHub token you just gave, in ${cfg}."
+  echo "   Only ${SERVICE_USER} and root can read that file (mode 600), as with the other secrets."
+  echo "   Updates use it to fetch new images. To replace it, make a new token, then as ${SERVICE_USER}:"
+  echo "   docker login ghcr.io -u <github-user>, and delete the old token on GitHub"
+  echo "   (RUNBOOK, \"Replacing the GitHub token\")."
+}
+
 bootstrap() {
   # Root phase only. Runs once; hands over to the service user.
   if [ "$(id -u)" -ne 0 ]; then
@@ -639,11 +653,13 @@ PROF
     rm -f secrets/.recover-registry
     registry_login "$GH_USER" "$GH_TOKEN" \
       || fail "The image registry refused that GitHub token. It needs read:packages. Run ${RESUME_CMD}."
+    registry_login_note
   elif ! sudo -u "$SERVICE_USER" sh -c 'grep -q ghcr.io ~/.docker/config.json' 2>/dev/null; then
     echo ""
     echo "The container images are pulled from GitHub's registry (private while"
     echo "licensing is in development). A GitHub personal access token with"
     echo "read:packages is required (Settings -> Developer settings -> Tokens classic)."
+    echo "Give it read:packages and nothing else, and an expiry date: this server keeps it."
     printf "GitHub username [marlon-thomas]: "
     read -r GH_USER
     GH_USER="${GH_USER:-marlon-thomas}"
@@ -652,6 +668,7 @@ PROF
       echo "   Login failed — the token needs read:packages scope."
       read_mandatory GH_TOKEN "GitHub token (read:packages): " silent
     done
+    registry_login_note
   fi
 
   echo ""
