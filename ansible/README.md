@@ -19,8 +19,8 @@ Incus guest, and `install.sh` runs this playbook inside it (`connection=local`).
 1. common — packages, service user, docker, sysctl (unprivileged port floor), firewall
 2. authentik — secrets (0444 rootless-readable), blueprint render + mounts,
    identity-plane up, waits for OIDC discovery 200
-3. workforce — .env (pinned version, correct image), JVM truststore from the
-   gateway chain, app-plane up, waits for build-meta 200
+3. workforce — .env (pinned version, correct image), JVM truststore (present, and
+   trusting the local test CA in certs mode), app-plane up, waits for build-meta 200
 
 install.sh remains the interactive front door (prompts, handover); it delegates
 the convergent work here via `connection=local` on the server.

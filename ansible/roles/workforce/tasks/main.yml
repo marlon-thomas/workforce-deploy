@@ -14,25 +14,49 @@
   # from what .env already says (install.sh passes it all in), so a setting made there is kept.
   when: not (keep_env | default(false) | bool)
 
-- name: api JVM truststore — local test-CA file in certs mode (deterministic,
-    network-free, no race with the gateway's own cert rotation), presented
-    chain via s_client otherwise
+# Workforce issue 555. The certificate goes into the folder the keytool container mounts, and is removed after: it
+# used to go to the host's /tmp, which the container never sees, so every import failed and the task passed on its
+# last line anyway. Only the local test CA (certs mode) is imported, from the file on this machine. The other modes'
+# certificates come from public CAs the truststore already trusts (it is a copy of the JRE's own), and importing
+# whatever answered on port 443 would make the JVM trust it for every connection, which the old path bug happened
+# to prevent. install.sh's root phase normally does all of this already; this is for when its copy failed.
+- name: api JVM truststore present, trusting the local test CA in certs mode
   ansible.builtin.shell: |
-    set -o pipefail
-    if [ -f /opt/workforce-deploy/secrets/tls/ca.crt ]; then
-      openssl x509 -in /opt/workforce-deploy/secrets/tls/ca.crt -outform DER \
-        > /tmp/auth-cert.der
-    else
-      echo | openssl s_client -connect {{ auth_hostname }}:443 -servername {{ auth_hostname }} 2>/dev/null \
-        | openssl x509 -outform DER > /tmp/auth-cert.der
+    set -euo pipefail
+    cd /opt/workforce-deploy
+    . ./bin/lib/common.sh
+    use_docker_socket
+    ca=""
+    if [ -s secrets/tls/ca.crt ]; then
+      ca=.truststore-ca.der
+      trap 'rm -f "secrets/$ca"' EXIT
+      openssl x509 -in secrets/tls/ca.crt -outform DER > "secrets/$ca"
+      chmod 644 "secrets/$ca"
+    elif [ -f secrets/api-truststore.jks ] && [ -s secrets/api-truststore.jks ]; then
+      echo "truststore: unchanged"; exit 0
     fi
-    docker run --rm -v /opt/workforce-deploy/secrets:/out eclipse-temurin:25-jre@sha256:ecdc0adb37bde1a281c4d245a3cd535004b1fc8322d560f5b09463b248c81df0 \
-      keytool -importcert -noprompt -alias careangels-gateway \
-      -file /out/auth-cert.der -keystore /out/api-truststore.jks -storepass changeit
-    chmod 644 /opt/workforce-deploy/secrets/api-truststore.jks
+    # The alias the root phase of install.sh uses: whichever of the two gets there first, the other finds it.
+    docker run --rm -e CA="$ca" -v "$PWD/secrets:/out" \
+      eclipse-temurin:25-jre@sha256:ecdc0adb37bde1a281c4d245a3cd535004b1fc8322d560f5b09463b248c81df0 sh -euc '
+        ks=/out/api-truststore.jks; alias=care-angels-test-ca
+        if [ -d "$ks" ]; then rmdir "$ks"; fi
+        if [ ! -s "$ks" ]; then cp "$JAVA_HOME/lib/security/cacerts" "$ks"; echo "truststore: created"; fi
+        if [ -n "$CA" ]; then
+          want="$(keytool -printcert -file "/out/$CA" | sed -n "s/^.*SHA256: //p")"
+          have="$(keytool -list -v -alias "$alias" -keystore "$ks" -storepass changeit 2>/dev/null | sed -n "s/^.*SHA256: //p" || true)"
+          if [ -z "$want" ]; then echo "the test CA certificate could not be read" >&2; exit 1; fi
+          if [ "$have" != "$want" ]; then
+            if [ -n "$have" ]; then keytool -delete -alias "$alias" -keystore "$ks" -storepass changeit; fi
+            keytool -importcert -noprompt -alias "$alias" -file "/out/$CA" -keystore "$ks" -storepass changeit >/dev/null
+            echo "truststore: test CA imported"
+          fi
+        fi
+        chmod 644 "$ks"'
+    echo "truststore: checked"
   args:
     executable: /bin/bash
-  changed_when: true
+  register: truststore
+  changed_when: "'truststore: created' in truststore.stdout or 'imported' in truststore.stdout"
 
 - name: Export authentik's JWT signing public key (static-key id_token validation)
   ansible.builtin.shell: |
