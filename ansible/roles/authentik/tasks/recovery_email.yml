@@ -72,10 +72,12 @@
           outside this server in .env, then run ./bin/update.sh again. Nothing was changed.
         quiet: true
 
+    # Through docker exec, not docker cp: Docker 29.10 refuses docker cp into authentik's read-only root file
+    # system (Workforce issue 551). wf-: older root-owned copies may still sit under the old name (main.yml).
     - name: Recovery-address script copied into authentik
-      ansible.builtin.command: >-
-        docker cp {{ role_path }}/files/admin-recovery-email.py
-        workforce-deploy-authentik-server-1:/tmp/admin-recovery-email.py
+      ansible.builtin.command:
+        argv: [docker, exec, -i, workforce-deploy-authentik-server-1, sh, -c, "cat > /tmp/wf-admin-recovery-email.py"]
+        stdin: "{{ lookup('ansible.builtin.file', role_path + '/files/admin-recovery-email.py') }}"
       changed_when: false
       environment:
         DOCKER_HOST: "unix:///run/user/{{ ak_su_uid.stdout }}/docker.sock"
@@ -83,7 +85,7 @@
     - name: Administrator accounts' email in authentik now
       ansible.builtin.command:
         argv: [docker, exec, -i, -w, /, workforce-deploy-authentik-server-1,
-               ak, shell, -c, "exec(open('/tmp/admin-recovery-email.py').read())"]
+               ak, shell, -c, "exec(open('/tmp/wf-admin-recovery-email.py').read())"]
         stdin: "{{ {'mode': 'read', 'email': recovery_email} | to_json }}"
       register: ak_recovery_read
       until: (ak_recovery_read.stdout_lines | default([]) | select('match', '^ADMIN_RECOVERY ') | list | length) > 0
@@ -152,7 +154,7 @@
     - name: Recovery address set on the administrator accounts in authentik
       ansible.builtin.command:
         argv: [docker, exec, -i, -w, /, workforce-deploy-authentik-server-1,
-               ak, shell, -c, "exec(open('/tmp/admin-recovery-email.py').read())"]
+               ak, shell, -c, "exec(open('/tmp/wf-admin-recovery-email.py').read())"]
         stdin: "{{ {'mode': 'write', 'email': recovery_email, 'bootstrap_email': 'akadmin@' ~ auth_hostname} | to_json }}"
       register: ak_recovery_write
       when: >-

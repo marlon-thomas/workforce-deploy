@@ -423,7 +423,7 @@ for f in "$REPO"/gateway/Caddyfile "$REPO"/gateway/Caddyfile.duckdns "$REPO"/gat
 done
 check "the converge closes the first-run page" "$(grep -c 'Setup.set(True)' "$REPO/ansible/roles/authentik/files/sign-in-hardening.py")" 1
 check "and moves the score's floor below the lock" "$(grep -c 'reputation_lower_limit = -100' "$REPO/ansible/roles/authentik/files/sign-in-hardening.py")" 1
-check "the converge runs it" "$(grep -c "ak shell -c \"exec(open(./tmp/sign-in-hardening.py.)" "$REPO/ansible/roles/authentik/tasks/main.yml")" 1
+check "the converge runs it" "$(grep -c "ak shell -c \"exec(open(./tmp/wf-sign-in-hardening.py.)" "$REPO/ansible/roles/authentik/tasks/main.yml")" 1
 RESET="$REPO/bin/reset-admin.sh"
 check "the operator's recovery removes every sign-in method of every class authentik has (new problem 6, issue 487)" \
   "$(grep -c 'for m in device_classes():' "$RESET")/$(grep -c 'removed\[m._meta.label\] = m.objects.filter(user=u).count()' "$RESET")" 1/1

@@ -181,14 +181,18 @@
     group: "{{ service_user }}"
     mode: "0644"
 
+# The scripts go into authentik's /tmp (a tmpfs) through docker exec, not docker cp: its root file system is
+# read-only (compose.yaml), and Docker 29.10 refuses docker cp into such a container (Workforce issue 551). The
+# names start with wf- because an older docker cp left root-owned copies under the old names, which this user
+# can neither overwrite nor remove in the sticky /tmp until the container is recreated.
 # Service account + invitation-only role + API token, converged inside authentik. The key goes
 # in on stdin (never argv or env); the script is idempotent.
 - name: invite service account converged
   ansible.builtin.shell: >-
-    docker cp {{ role_path }}/files/invite-service-account.py
-    workforce-deploy-authentik-server-1:/tmp/invite-service-account.py &&
+    docker exec -i workforce-deploy-authentik-server-1 sh -c 'cat > /tmp/wf-invite-service-account.py'
+    < {{ role_path }}/files/invite-service-account.py &&
     docker exec -i -w / workforce-deploy-authentik-server-1
-    ak shell -c "exec(open('/tmp/invite-service-account.py').read())"
+    ak shell -c "exec(open('/tmp/wf-invite-service-account.py').read())"
   args:
     stdin: "{{ ak_invite_token }}"
   register: ak_invite_sa
@@ -205,10 +209,10 @@
 # pre-ADR authenticator apps removed once. Idempotent.
 - name: sign-in hardening converged
   ansible.builtin.shell: >-
-    docker cp {{ role_path }}/files/sign-in-hardening.py
-    workforce-deploy-authentik-server-1:/tmp/sign-in-hardening.py &&
+    docker exec -i workforce-deploy-authentik-server-1 sh -c 'cat > /tmp/wf-sign-in-hardening.py'
+    < {{ role_path }}/files/sign-in-hardening.py &&
     docker exec -i -w / workforce-deploy-authentik-server-1
-    ak shell -c "exec(open('/tmp/sign-in-hardening.py').read())"
+    ak shell -c "exec(open('/tmp/wf-sign-in-hardening.py').read())"
   register: ak_sign_in_hardening
   until: "'sign-in hardening converged' in (ak_sign_in_hardening.stdout | default(''))"
   retries: 10
