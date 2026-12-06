@@ -667,19 +667,57 @@ python3 bin/deploy_to_test.py --snapshot    # after a verified run: re-take 'cle
 Incus access: `incus-admin` membership or passwordless `sudo incus` (the
 restricted `incus` group only sees its own per-user project). The deployer never
 creates or destroys the container. Creating it is a one-time manual job,
-recorded here as it was done on 2026-10-11:
+recorded here as it was done on 2026-10-11, with what a rebuild on 1 December 2026
+found missing from the first record (Workforce issue 547). Below, `<guest-ip>` is a free
+address in the bridge's network and `<bridge-ip>` the bridge's own address
+(`sudo incus network get testbr0 ipv4.address --project appliance`, without the `/24`).
 
 1. A project with its own storage pool, profile (root disk + network) and a
-   bridge on `10.230.4.0/24`; then
-   `incus launch images:ubuntu/24.04 workforce-test --project appliance`
-   with `security.nesting=true` (rootless Docker inside).
-2. Host NAT for the bridge, persisted as `incus-nat.service` (MASQUERADE +
+   bridge, `testbr0`, on a private `/24`. Then the container, with the settings the appliance needs:
+
+   ```bash
+   sudo incus launch images:ubuntu/24.04 workforce-test --project appliance \
+     -c security.nesting=true -c security.privileged=true \
+     -c limits.cpu=4 -c limits.memory=10GiB -c boot.autostart=true
+   ```
+
+   `security.nesting` lets rootless Docker run inside. `security.privileged` (the first container
+   had it too) makes the guest's root the host's root, so keep it to this test appliance, never
+   anything holding real data. `boot.autostart` starts it again when the devbox restarts.
+2. A fixed address, before anything needs the network: `testbr0` hands out no DHCP addresses, so
+   without this the container never gets one and apt hangs. In the guest
+   (`sudo incus exec workforce-test --project appliance -- bash`), write
+   `/etc/systemd/network/99-static.network`:
+
+   ```ini
+   [Match]
+   Name=eth0
+
+   [Network]
+   Address=<guest-ip>/24
+   Gateway=<bridge-ip>
+   DNS=1.1.1.1
+   DNS=8.8.8.8
+   ```
+
+   then remove Ubuntu's DHCP settings and restart the network:
+
+   ```bash
+   rm -f /etc/netplan/10-lxc.yaml /run/systemd/network/10-netplan-eth0.network
+   systemctl restart systemd-networkd
+   ip -4 addr show eth0          # shows <guest-ip>
+   ```
+3. Host NAT for the bridge, persisted as `incus-nat.service` (MASQUERADE +
    FORWARD accepts — ufw's FORWARD drop otherwise blocks guest egress).
-3. Guest DNS: `/etc/resolv.conf` with 1.1.1.1/8.8.8.8 (the systemd-resolved
-   symlink removed).
-4. `openssh-server` in the guest (bootstrap.py connects over SSH; the
-   deployer authorises your key for root and pins the host key via `incus exec`).
-5. `python3 bin/deploy_to_test.py` — Tailscale + DuckDNS, the interactive
+4. Guest DNS: the two `DNS=` lines in step 2. systemd-resolved passes them on, so
+   `/etc/resolv.conf` stays as Ubuntu ships it. (The first container had a hand-written
+   `/etc/resolv.conf` with the same two servers, the systemd-resolved symlink removed; either works.)
+5. `openssh-server` in the guest (`apt-get update && apt-get install -y openssh-server`;
+   bootstrap.py connects over SSH; the deployer authorises your key for root and pins the
+   host key via `incus exec`). Ubuntu 24.04 starts ssh from `ssh.socket`, so
+   `systemctl is-active ssh` says `inactive` even though port 22 is listening:
+   `systemctl is-active ssh.socket` or `ss -tln | grep ':22 '` shows it is.
+6. `python3 bin/deploy_to_test.py` — Tailscale + DuckDNS, the interactive
    install, converge, verify — then `--snapshot` for the `clean` baseline.
 
 ## Cutting a production release
