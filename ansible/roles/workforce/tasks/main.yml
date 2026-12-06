@@ -35,11 +35,16 @@
     elif [ -f secrets/api-truststore.jks ] && [ -s secrets/api-truststore.jks ]; then
       echo "truststore: unchanged"; exit 0
     fi
+    # Made here, by the account that owns secrets/, before the container runs. Under --system-docker the container
+    # runs as the host root, and a file it made would be root-owned: secret_modes could not chmod it, and every
+    # update.sh after would stop on that. The container only writes into this file, which keeps its owner. A folder
+    # in its place is what docker makes for a bind mount of a missing file; it is empty, and this account may remove it.
+    if [ -d secrets/api-truststore.jks ]; then rmdir secrets/api-truststore.jks; fi
+    [ -e secrets/api-truststore.jks ] || : > secrets/api-truststore.jks
     # The alias the root phase of install.sh uses: whichever of the two gets there first, the other finds it.
     docker run --rm -e CA="$ca" -v "$PWD/secrets:/out" \
       eclipse-temurin:25-jre@sha256:ecdc0adb37bde1a281c4d245a3cd535004b1fc8322d560f5b09463b248c81df0 sh -euc '
         ks=/out/api-truststore.jks; alias=care-angels-test-ca
-        if [ -d "$ks" ]; then rmdir "$ks"; fi
         if [ ! -s "$ks" ]; then cp "$JAVA_HOME/lib/security/cacerts" "$ks"; echo "truststore: created"; fi
         if [ -n "$CA" ]; then
           want="$(keytool -printcert -file "/out/$CA" | sed -n "s/^.*SHA256: //p")"

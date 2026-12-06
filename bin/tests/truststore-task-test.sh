@@ -35,6 +35,9 @@ while [ $# -gt 0 ]; do
 done
 shift   # the image
 [ "$1" = sh ] && [ "$dst" = /out ] || { echo "fake docker: not the expected call" >&2; exit 99; }
+# What the container finds: under --system-docker it runs as the host root, so a truststore it made would be root's.
+if [ -f "$src/api-truststore.jks" ] && [ ! -L "$src/api-truststore.jks" ]; then stat -c %i "$src/api-truststore.jks" > "$FAKE_SEEN"
+else echo "no file" > "$FAKE_SEEN"; fi
 script="${3//\/out/$src}"
 exec env "${envs[@]}" JAVA_HOME="$FAKE_JRE" PATH="$FAKE_KT:$PATH" sh "$2" "$script"
 SH
@@ -67,7 +70,7 @@ case "$op" in
 esac
 SH
 chmod +x "$FAKE/docker" "$WORK/kt/keytool"
-export PATH="$FAKE:$PATH" FAKE_CALLS="$WORK/calls" FAKE_JRE="$JRE" FAKE_KT="$WORK/kt" FAKE_KT_FAILS="$WORK/kt-fails"
+export PATH="$FAKE:$PATH" FAKE_CALLS="$WORK/calls" FAKE_JRE="$JRE" FAKE_KT="$WORK/kt" FAKE_KT_FAILS="$WORK/kt-fails" FAKE_SEEN="$WORK/seen"
 export DOCKER_HOST="unix://$WORK/no-such.sock"
 
 # The task's shell, as ansible runs it, with its paths moved to the folder given.
@@ -128,11 +131,18 @@ check "no truststore: the task succeeds" "$rc" 0
 check "no truststore: made from the JRE's default roots" "$(grep -c 'the JRE default roots' "$D/secrets/api-truststore.jks")" 1
 check "no truststore: and the CA is in it" "$(grep -c '^care-angels-test-ca ' "$D/secrets/api-truststore.jks")" 1
 check "no truststore: ansible counts it a change" "$(grep -c 'truststore: created' "$WORK/out")" 1
+# The finding of the review of issue 555: made by the container under --system-docker, it was root's, and secret_modes
+# (update.sh) stopped on it. Made here first, the container only writes into it.
+check "no truststore: it is made before the container runs, and the container keeps that file" \
+  "$(cat "$WORK/seen")" "$(stat -c %i "$D/secrets/api-truststore.jks")"
+check "no truststore: owned like secrets/" "$(stat -c %u:%g "$D/secrets/api-truststore.jks")" "$(stat -c %u:%g "$D/secrets")"
 # docker made a folder where the file should be (a bind mount of a missing file)
 rm -f "$D/secrets/api-truststore.jks"; mkdir "$D/secrets/api-truststore.jks"
 run_task; rc=$?
 check "a folder in its place: the task succeeds" "$rc" 0
 check "a folder in its place: now a file" "$([ -f "$D/secrets/api-truststore.jks" ] && echo file)" file
+check "a folder in its place: the file is made before the container runs" \
+  "$(cat "$WORK/seen")" "$(stat -c %i "$D/secrets/api-truststore.jks")"
 
 # --- an import that fails stops the install, and still leaves no certificate behind
 make_ca "$D/secrets/tls/ca.crt" "A Third Fictitious Test CA"
@@ -155,6 +165,8 @@ run_task; rc=$?
 check "public certificates, no truststore: the task succeeds" "$rc" 0
 check "public certificates, no truststore: made from the JRE's" "$(cat "$D/secrets/api-truststore.jks")" "the JRE default roots"
 check "public certificates, no truststore: nothing imported" "$(grep -c 'keytool -importcert' "$FAKE_CALLS")" 0
+check "public certificates, no truststore: made before the container runs" \
+  "$(cat "$WORK/seen")" "$(stat -c %i "$D/secrets/api-truststore.jks")"
 
 echo "truststore task self-test: ${PASS} passed, ${FAILN} failed"
 [ "$FAILN" -eq 0 ]
