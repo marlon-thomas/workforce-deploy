@@ -1083,7 +1083,8 @@ GTP_PROBLEM="$(gateway_proxies_problem)"
 # And the sign-in limits' settings (Workforce issue 462, contract R.3 and R.4).
 SIL_PROBLEM="$(sign_in_limits_problem)"
 [ -z "$SIL_PROBLEM" ] || { echo "$SIL_PROBLEM (RUNBOOK §7a). Nothing was changed."; exit 1; }
-cat > .env <<ENV
+# Owner-only from the first byte: it holds the relay password and tokens (umask in a subshell of its own).
+( umask 077 && cat > .env ) <<ENV
 ENV_NAME=${ENV_NAME:-prod}
 APP_HOSTNAME=${APP_HOSTNAME}
 AUTH_HOSTNAME=${AUTH_HOSTNAME}
@@ -1112,8 +1113,22 @@ BACKUP_TARGET=${BACKUP_TARGET}
 # The public half of the age key off-site copies are encrypted to; the private half stays off this
 # server. With a target and no usable recipient, nothing goes off-site (RUNBOOK).
 BACKUP_ENCRYPT_RECIPIENT=${BACKUP_ENCRYPT_RECIPIENT:-}
+
+# Outgoing email and server alerts, as answered above (Workforce issue 552). Kept here from the start: an install
+# that stops before the playbook writes .env, and is run again, still has them. The playbook writes them again.
 ENV
 chmod 600 .env
+# In single quotes, which bash and Docker Compose both read exactly as written. questions.sh refuses a single
+# quote, or a backslash at the end, in each answer; only a value from the environment file can have one, and that
+# file is read again on a resume. printf is bash's own, so the relay password is on no command line.
+for k in SMTP_HOST SMTP_PORT SMTP_USERNAME SMTP_PASSWORD SMTP_STARTTLS SMTP_FROM OPS_ALERT_EMAIL OPS_HEARTBEAT_URL; do
+  v="${!k:-}"
+  case "$v" in
+    *"'"*|*\\) warn "${k} (from the environment file) can't go into .env in single quotes; a resume reads it from that file again." ;;
+    *) printf "%s='%s'\n" "$k" "$v" >> .env ;;
+  esac
+done
+unset k v
 
 # Load for the preflight/pull + the ansible extra-vars.
 # shellcheck disable=SC1091

@@ -5,6 +5,11 @@
 # SMTP_*, OPS_ALERT_EMAIL / OPS_HEARTBEAT_URL and ADMIN_RECOVERY_EMAIL.
 # shellcheck shell=bash disable=SC2034  # the answers are read by install.sh
 
+# env_unsafe VALUE — true when .env can't keep VALUE as the installer writes the mail and alert answers there, in
+# single quotes (Workforce issue 552): a single quote can't be inside one, nor a backslash at its end (Docker
+# Compose takes \' as not closing the quote, and then won't start anything).
+env_unsafe() { case "$1" in *"'"*|*\\) return 0 ;; esac; return 1; }
+
 # Question 6: who outside this server is emailed when a health check fails (bin/healthwatch.sh).
 # Pre-filled from the environment file (test: a mailpit-caught address); Enter keeps it.
 ask_alert_address() {
@@ -27,6 +32,10 @@ ask_alert_address() {
       warn "No alert address: problems will only be logged (logs/healthwatch.log). To add one later, set
      OPS_ALERT_EMAIL in .env, then: docker compose up -d backup   (RUNBOOK §7b)"
       return 0
+    fi
+    if env_unsafe "$ans"; then
+      echo "     An address with a single quote (') in it can't be kept in .env. Use another one." >&2
+      continue
     fi
     problems="$(alert_address_problems "$ans" "${APP_HOSTNAME:-}" "${AUTH_HOSTNAME:-}")"
     if printf '%s\n' "$problems" | grep -q '^bad:'; then
@@ -71,6 +80,7 @@ ask_heartbeat() {
       return 0
     fi
     case "$ans" in
+      *"'"*|*\\) echo "     A ping URL with a single quote ('), or ending in a backslash, can't be kept in .env. Paste the one the service gave you." >&2 ;;
       https://?*.?*/*) OPS_HEARTBEAT_URL="$ans"; say "Uptime check ping set (the URL is kept in .env, never shown in logs)."; return 0 ;;
       *) echo "     That isn't an https:// address — paste the ping URL the service gave you." >&2 ;;
     esac
@@ -125,6 +135,9 @@ TXT
          relay="${relay// /}"
          SMTP_HOST="${relay%%:*}"
          [ "$relay" = "$SMTP_HOST" ] || SMTP_PORT="${relay##*:}"
+         case "$SMTP_HOST" in
+           ''|*[!A-Za-z0-9.-]*) echo "     That isn't a host name: letters, digits, dots and hyphens, then :port." >&2; continue ;;
+         esac
          case "$SMTP_PORT" in
            ''|*[!0-9]*) echo "     The port must be a number (usually 587)." >&2; continue ;;
            465) echo "     Workforce sends with STARTTLS, so port 465 (implicit TLS) won't work. Use the provider's port 587." >&2; continue ;;
@@ -135,8 +148,12 @@ TXT
   done
   SMTP_STARTTLS=true
   [ -z "$hint" ] || printf '     %s\n' "$hint"
-  read -r -p "     User name (Enter if the provider allows this server by its IP address): " SMTP_USERNAME
-  SMTP_USERNAME="${SMTP_USERNAME// /}"
+  while :; do
+    read -r -p "     User name (Enter if the provider allows this server by its IP address): " SMTP_USERNAME
+    SMTP_USERNAME="${SMTP_USERNAME// /}"
+    env_unsafe "$SMTP_USERNAME" || break
+    echo "     A user name with a single quote ('), or ending in a backslash, can't be kept in .env. Check it with your provider." >&2
+  done
   SMTP_PASSWORD=""
   if [ -n "$SMTP_USERNAME" ]; then
     while :; do
@@ -153,8 +170,12 @@ TXT
   fi
   fromdef="noreply@${BASE_DOMAIN:-${APP_HOSTNAME#*.}}"
   case "$SMTP_USERNAME" in *@*.*) [ "$choice" = 1 ] && fromdef="$SMTP_USERNAME" ;; esac
-  read -r -p "     Send as (From address) [${fromdef}]: " SMTP_FROM
-  SMTP_FROM="${SMTP_FROM// /}"; SMTP_FROM="${SMTP_FROM:-$fromdef}"
+  while :; do
+    read -r -p "     Send as (From address) [${fromdef}]: " SMTP_FROM
+    SMTP_FROM="${SMTP_FROM// /}"; SMTP_FROM="${SMTP_FROM:-$fromdef}"
+    env_unsafe "$SMTP_FROM" || break
+    echo "     A From address with a single quote (') in it can't be kept in .env. Use another one." >&2
+  done
   say "Outgoing email: ${SMTP_HOST}:${SMTP_PORT} as ${SMTP_FROM}. Ask your provider for the DNS records (SPF and DKIM)"
   echo "     for $(printf '%s' "${SMTP_FROM##*@}") — without them, email from Workforce is likely to land in spam."
 }

@@ -103,6 +103,26 @@ fresh; SMTP_HOST=mailpit; SMTP_PORT=1025
 ask_relay > /dev/null 2>&1 < /dev/null
 check "env relay kept" "$SMTP_HOST:$SMTP_PORT" "mailpit:1025"
 
+# --- relay: what .env can't keep in single quotes (Workforce issue 552) is asked again: a host that isn't one (the
+# provider question comes again, as for a wrong port), a user name with a quote, and a From address with one
+fresh
+ask_relay > /dev/null 2>&1 <<'IN'
+7
+smtp.exa'mple.net:587
+7
+smtp.example.net:587
+o'brien@example.test
+ends-in-a-slash\
+relay-user
+fictitious-pass
+o'brien@carehome.example.test
+sender@carehome.example.test
+IN
+check "552: host refused, then taken" "$SMTP_HOST:$SMTP_PORT" "smtp.example.net:587"
+check "552: user names refused, then taken" "$SMTP_USERNAME" "relay-user"
+check "552: From refused, then taken" "$SMTP_FROM" "sender@carehome.example.test"
+check "552: env_unsafe" "$(env_unsafe "it's" && echo y)$(env_unsafe 'a\' && echo y)$(env_unsafe 'a"b$c\d' || echo n)" "yyn"
+
 # --- alert address: bad, then own domain declined, then accepted elsewhere; heartbeat set
 fresh
 ask_alert_address > /dev/null 2>&1 <<'IN'
@@ -141,6 +161,17 @@ hc-ping.example/abc
 https://hc-ping.example/abc
 IN
 check "https only" "$OPS_HEARTBEAT_URL" "https://hc-ping.example/abc"
+
+# --- 552: an alert address and a ping URL with a single quote can't be kept in .env, so they're asked again
+fresh
+ask_alert_address > /dev/null 2>&1 <<'IN'
+o'brien@elsewhere.example
+ops@elsewhere.example
+https://hc-ping.example/it's
+https://hc-ping.example/abc
+IN
+check "552: alert address with a quote refused" "$OPS_ALERT_EMAIL" "ops@elsewhere.example"
+check "552: ping URL with a quote refused" "$OPS_HEARTBEAT_URL" "https://hc-ping.example/abc"
 
 # --- recovery email: a list refused, own domain declined, then an outside address; pre-fill kept
 fresh; unset ADMIN_RECOVERY_EMAIL
