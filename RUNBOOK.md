@@ -117,6 +117,11 @@ Workforce release key and pulls the application image by that signed digest (see
 signatures" below; the token from item 3 authorises the pull), starts the stack, connects the
 sign-in server, and finishes with a green/red health table.
 
+The answers go into `.env` (mode 600) as soon as they are all in, so if the install stops after
+that, running it again carries on with them and asks nothing. A generated administrator password
+is saved in `secrets/initial-admin-password` before anything uses it, for the same reason (README,
+"The first administrator password").
+
 ### Replacing the GitHub token
 
 The installer logs the service user in to the image registry with the token you give it, and Docker

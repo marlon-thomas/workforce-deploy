@@ -126,6 +126,29 @@ read_mandatory() {
   done
 }
 
+# The administrator password the installer generates (Workforce issue 554). It is saved in ADMIN_RECORD, readable by
+# its owner only, as soon as it is made: before the playbook gives it to the sign-in server, which creates `admin`
+# with it once and never changes it after. So an install that stops after that point and is run again uses the
+# same password, not a new one nobody has seen. Bash's own printf and read move it, so it is on no command line.
+# The summary at the end shows it once; the file stays until the operator deletes it (README, "The first
+# administrator password").
+ADMIN_RECORD=secrets/initial-admin-password
+admin_record_write() {   # PASSWORD — false when it couldn't be saved
+  # In place, under its own name: secret_modes (bin/lib/common.sh) opens every other file in secrets/ to 644, so a
+  # temporary file left by an installer killed at the wrong moment would not stay closed. Owner-only from the first
+  # byte (umask), then read-only. A short or empty one left by a failed write is refused by admin_record_read.
+  mkdir -p "${ADMIN_RECORD%/*}" && rm -f "$ADMIN_RECORD" || return 1
+  ( umask 077 && printf '%s\n' "$1" > "$ADMIN_RECORD" ) && chmod 400 "$ADMIN_RECORD"
+}
+admin_record_read() {    # VAR — VAR set to the saved password; false when there is none that could be one
+  local __pw=""
+  [ -s "$ADMIN_RECORD" ] && [ -r "$ADMIN_RECORD" ] || return 1
+  IFS= read -r __pw < "$ADMIN_RECORD" || [ -n "$__pw" ] || return 1
+  # Shorter than any password the installer accepts: not one it saved (one run once left two stray bytes here).
+  [ "${#__pw}" -ge 16 ] || return 1
+  printf -v "$1" '%s' "$__pw"
+}
+
 # ============================================================ helpers
 
 # The installer's mail and off-site backup questions (relay, alert address, uptime check, backup
@@ -503,11 +526,15 @@ INV
 
   if [ "$ANSIBLE_RC" -ne 0 ]; then
     FAILED_TASK="$(awk '/^TASK \[/ { t = $0 } /^(fatal|failed):|FAILED!/ { f = t } END { print f }' "$INSTALL_LOG")"
+    ADMIN_WORDS=""
+    [ ! -s "$ADMIN_RECORD" ] || ADMIN_WORDS="
+     The administrator password generated at install is kept in secrets/initial-admin-password,
+     and resuming uses that same one."
     fail "The platform did not converge (ansible exit ${ANSIBLE_RC}).
      Failed task : ${FAILED_TASK:-unknown — see the log}
      Full log    : $(pwd)/${INSTALL_LOG}
      Fix the cause, then resume (safe — already-converged steps are skipped):
-       cd $(pwd) && ${RESUME_CMD}"
+       cd $(pwd) && ${RESUME_CMD}${ADMIN_WORDS}"
   fi
   # The playbook applies this too. Here as well, so that whatever made a secret, it ends readable.
   # A file this account can't change shouldn't stop an install: the doctor's "app secrets" row names it.
@@ -848,10 +875,11 @@ if [ -f .env ]; then
     [ -z "$SIL_PROBLEM" ] || { echo "$SIL_PROBLEM (RUNBOOK §7a). Nothing was changed."; exit 1; }
     preflight_network
     preflight_and_pull
-    # ADMIN_PASSWORD for the playbook: resume uses a fresh random value — the
-    # blueprint's user entry is state:created, so it only applies to a NEW user
-    # and never reverts an existing admin password.
-    ADMIN_PASSWORD="$(openssl rand -base64 18)"
+    # ADMIN_PASSWORD for the playbook. The blueprint's user entry is state:created: it only applies to a NEW user
+    # and never reverts an existing admin password. A first install that generated one and stopped part-way
+    # saved it (admin_record_write), and that one is used, whether or not `admin` was made before it stopped
+    # (Workforce issue 554). Otherwise a random value, which a server already installed never uses. Not shown here.
+    admin_record_read ADMIN_PASSWORD || ADMIN_PASSWORD="$(openssl rand -base64 18)"
     run_ansible_site
     # doctor exits non-zero only on FAIL rows (WARN rows never count), so a
     # red health check is a failed install, not a footnote.
@@ -862,9 +890,11 @@ if [ -f .env ]; then
      Resume after fixing: cd $(pwd) && ${RESUME_CMD}"
     echo ""
     # Resume never re-prompts and never changes the admin password; if the
-    # original was auto-generated it lives in the recoverable file (#15).
+    # original was auto-generated it lives in the recoverable file (#15). Where it is, never what it is: a
+    # first install that stopped part-way never showed it, and the file is how to read it (issue 554).
     [ -f secrets/initial-admin-password ] && \
-      echo "  (initial admin password, unless you changed it: cat ./secrets/initial-admin-password)"
+      echo "  (the administrator password generated at install, unless you changed it: cat ./secrets/initial-admin-password;
+   store it somewhere safe, then delete that file)"
     echo "Re-run ./bin/update.sh <version> to change versions."
     exit 0
   fi
@@ -963,7 +993,10 @@ else
   read_mandatory ACME_EMAIL "2/6  Email for security-certificate notices: "
 fi
 
-printf '3/6  Pick a password for the first administrator (Enter = generate a strong one): '
+ENTER_WORDS="generate a strong one"
+admin_record_read EARLIER_ADMIN && ENTER_WORDS="the one generated for an earlier try"
+unset EARLIER_ADMIN
+printf '3/6  Pick a password for the first administrator (Enter = %s): ' "$ENTER_WORDS"
 read -rs ADMIN_PASSWORD
 echo ""
 # Review of the controller bundle (finding 1): wrong tries at this account lock only the address they come from
@@ -975,7 +1008,15 @@ while [ -n "${ADMIN_PASSWORD}" ] && [ "${#ADMIN_PASSWORD}" -lt 16 ]; do
   echo ""
 done
 if [ -z "${ADMIN_PASSWORD}" ]; then
-  ADMIN_PASSWORD="$(openssl rand -base64 18)"
+  # Saved before anything uses it (Workforce issue 554). One an earlier try saved is used again: that try may
+  # already have made `admin` with it.
+  if admin_record_read ADMIN_PASSWORD; then
+    say "Using the password generated for the earlier try, kept in secrets/initial-admin-password."
+  else
+    ADMIN_PASSWORD="$(openssl rand -base64 18)"
+    admin_record_write "$ADMIN_PASSWORD" || fail "Couldn't save the generated administrator password in secrets/, so nothing
+     was installed. Check that $(id -un) owns secrets/ and can write there, then run ${RESUME_CMD}."
+  fi
   GENERATED_ADMIN=1
 else
   GENERATED_ADMIN=0
@@ -986,6 +1027,11 @@ else
     [ "${ADMIN_PASSWORD}" = "${ADMIN_PASSWORD2}" ] && break
     printf '     Passwords did not match — enter again (Ctrl+C to exit).\n'
   done
+  unset ADMIN_PASSWORD2
+  # Never removed here: if .env was deleted after a full install, that file may hold the only copy of the password
+  # `admin` really has (the blueprint never changes it).
+  [ ! -e "$ADMIN_RECORD" ] || warn "secrets/initial-admin-password holds a password generated for an earlier try, not the one
+     you typed. Once the install is done and you can sign in with yours, delete that file."
 fi
 ask_recovery_email
 
@@ -1185,17 +1231,17 @@ if [ "${GENERATED_ADMIN}" -eq 1 ]; then
   echo "      ${ADMIN_PASSWORD}"
   echo ""
   # Recoverable record (#15): this banner can scroll away under deploy_to_test's
-  # STEP 5 output before an operator ever reads it. Stored 0400; move the
-  # password somewhere safe, then delete the file.
-  mkdir -p secrets
-  printf '%s\n' "$ADMIN_PASSWORD" > secrets/initial-admin-password
-  chmod 400 secrets/initial-admin-password
-  # Never write silently-garbage records: one cold-boot run left a 2-byte
-  # literal backslash-n here (cause not identified). Fail LOUD instead.
+  # STEP 5 output before an operator ever reads it. Saved 0400 when it was
+  # generated, before the playbook ran (admin_record_write, Workforce issue 554),
+  # and not written again here: that file is what `admin` was made with.
+  # Never leave a silently-garbage record: one cold-boot run left a 2-byte
+  # literal backslash-n here (cause not identified). Say so LOUDLY instead.
   [ "${#ADMIN_PASSWORD}" -ge 16 ] || { echo "WARNING: generated admin password looks wrong (len=${#ADMIN_PASSWORD}) — run ./bin/reset-admin.sh after install" >&2; }
-  [ "$(wc -c < secrets/initial-admin-password)" -ge 16 ] || echo "WARNING: initial-admin-password record looks wrong — run ./bin/reset-admin.sh" >&2
+  REC_PW=""; admin_record_read REC_PW || REC_PW=""
+  [ "$REC_PW" = "$ADMIN_PASSWORD" ] || echo "WARNING: secrets/initial-admin-password doesn't hold the password above — keep the one shown here; if it doesn't sign you in, run ./bin/reset-admin.sh" >&2
+  unset REC_PW
   echo "  Also saved to ./secrets/initial-admin-password — move it somewhere safe"
-  echo "  and DELETE the file. deploy_to_test reprints it after the final update."
+  echo "  and DELETE the file. deploy_to_test reminds you while it is still there."
   echo ""
 fi
 

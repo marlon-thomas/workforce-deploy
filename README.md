@@ -82,12 +82,15 @@ defeat `-rs`. The password then surfaces in exactly three places, in order:
    block scrolls away if you started the run via `deploy_to_test.py` (the
    version-update stage prints minutes of output after it), so don't rely on
    scrolling back.
-2. **End of `deploy_to_test.py` (STEP 5)** — the full journey reprints it as
-   `initial admin password (auto-generated at install): …` at the very end,
-   when you're actually looking at the terminal.
+2. **End of `deploy_to_test.py` (STEP 5)** — at the very end, when you're
+   actually looking at the terminal, it reminds you that the file below is
+   still on the box and how to read it (it never prints the password itself:
+   deploy output ends up in logs).
 3. **On the appliance, durably** — `/opt/workforce-deploy/secrets/initial-admin-password`
-   (mode `0400`, service-user owned). It stays until you delete it. From the
-   devbox (test appliance):
+   (mode `0400`, service-user owned). It is written as soon as the password is
+   generated, before anything is installed, so an install that stops part-way
+   and is run again uses the same password (Workforce issue 554). It stays until
+   you delete it. From the devbox (test appliance):
 
    ```bash
    sudo incus exec workforce-test --project appliance -- cat /opt/workforce-deploy/secrets/initial-admin-password
@@ -100,7 +103,9 @@ file (`rm /opt/workforce-deploy/secrets/initial-admin-password`).
 
 **Resumes** (`already configured (.env exists) — resuming…`) never re-prompt
 and never change the admin password; the blueprint's user entry is
-`state: created`, so a running install can't overwrite it. If you picked your
+`state: created`, so a running install can't overwrite it. A first install that
+generated the password and stopped part-way never showed it: the resume uses the
+one in that file, and tells you to read it there. If you picked your
 own password at first install, none of the above files exist — the password is
 whatever you typed then.
 
