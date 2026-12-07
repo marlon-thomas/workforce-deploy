@@ -332,7 +332,7 @@ alert_address_problems() {
 # Workforce issue 519: this digest is still the build of 210419d (run 42611283067), with the DuckDNS plugin only. Until
 # it moves to the first build with caddy-ratelimit, bin/gateway-limits.sh keeps the per-address limits off ("the
 # gateway image has no rate-limit plugin"); the time and size limits work on it already.
-GATEWAY_OWN_IMAGE="ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@sha256:b736e9ab216c9c241d405b96b0a6222dcba15f1b9e323a668030bb188cc5e80c"
+GATEWAY_OWN_IMAGE="ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@sha256:e43f070e961688736b6560ff7be433288d12b8411cde6484a24d0877d50a30e7"
 
 # pin_gateway_image — a .env that names stock caddy (any tag or digest: installs before issue 519, and by its tag alone
 # before issue 53) or our own gateway any other way than this bundle's pin (by tag alone, or an older digest) gets

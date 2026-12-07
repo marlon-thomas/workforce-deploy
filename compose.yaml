@@ -192,7 +192,7 @@ services:
   gateway:
     # Workforce's own gateway (gateway/Dockerfile: caddy with the DuckDNS and rate-limit plugins), by the digest pinned in
     # bin/lib/common.sh (GATEWAY_OWN_IMAGE), never by its tag; bin/check-hardening.py checks the two agree.
-    image: ${GATEWAY_IMAGE:-ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@sha256:b736e9ab216c9c241d405b96b0a6222dcba15f1b9e323a668030bb188cc5e80c}
+    image: ${GATEWAY_IMAGE:-ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@sha256:e43f070e961688736b6560ff7be433288d12b8411cde6484a24d0877d50a30e7}
     restart: unless-stopped
     user: "10100:10100"
     read_only: true
