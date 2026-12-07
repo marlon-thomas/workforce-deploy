@@ -13,12 +13,14 @@
 # Host names under .localhost, so Caddy issues its own certificates and never asks a public CA (Caddyfile.duckdns's
 # DNS-01 line would ask DuckDNS, so it is left out of that file's copy here; the rest is the file).
 # Needs Docker. Every container and network it makes is removed at the end. Exit 0 = all pass.
+# GATEWAY_CLIENT_ADDRESS_IMAGE names another gateway image to run instead of the pin (a local build of
+# gateway/Dockerfile, before build-gateway.yml publishes it).
 #   ./bin/tests/gateway-client-address-e2e.sh
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 pin() { awk -v s="  $1:" '$0 == s {on=1} on && /image:/ {print $2; exit}' "$REPO/compose.yaml"; }
-CADDY_IMAGE="$(pin gateway | sed -E 's/^\$\{GATEWAY_IMAGE:-(.*)\}$/\1/')"
+CADDY_IMAGE="${GATEWAY_CLIENT_ADDRESS_IMAGE:-$(pin gateway | sed -E 's/^\$\{GATEWAY_IMAGE:-(.*)\}$/\1/')}"
 ECHO_IMAGE="$(pin authentik-server)"     # any pinned image with python3; this one is pulled for the other tests
 CURL_IMAGE="$(pin discovery-gate)"
 P="wf-gw-e2e-$$"
@@ -124,5 +126,5 @@ got="$(docker exec "$P-client" curl -s --max-time 10 "${FORGED[@]}" "http://$gw/
 for k, v in json.load(sys.stdin): print(k.lower() + "=" + v)' 2>/dev/null)"
 check "Caddyfile.smoke: the client's own address" "$(printf '%s\n' "$got" | grep '^x-forwarded-for=')" "x-forwarded-for=$CLIENT"
 
-echo "gateway client addresses on the pinned Caddy: ${PASS} passed, ${FAILN} failed"
+echo "gateway client addresses on ${GATEWAY_CLIENT_ADDRESS_IMAGE:-the pinned Caddy}: ${PASS} passed, ${FAILN} failed"
 [ "$FAILN" -eq 0 ]

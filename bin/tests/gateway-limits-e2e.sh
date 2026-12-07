@@ -40,7 +40,10 @@ check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); else FAILN=$((FAILN+1)); pr
 IMAGE="${GATEWAY_LIMITS_IMAGE:-}"
 if [ -z "$IMAGE" ]; then
   BUILT="wf-gateway-limits-e2e:$$"
-  docker build -q -t "$BUILT" "$REPO/gateway" >/dev/null || { echo "FAIL: gateway/Dockerfile doesn't build"; exit 1; }
+  # The build's own output on a failure (Workforce issue 519): docker build -q says only "did not complete
+  # successfully", not which module or package it was.
+  BUILDKIT_PROGRESS=plain docker build -t "$BUILT" "$REPO/gateway" >"$WORK/build.log" 2>&1 || {
+    echo "FAIL: gateway/Dockerfile doesn't build; the end of its output:"; tail -n 120 "$WORK/build.log"; exit 1; }
   IMAGE="$BUILT"
 fi
 check "the image has the rate-limit plugin" "$(docker run --rm "$IMAGE" caddy list-modules 2>/dev/null | grep -cx 'http.handlers.rate_limit')" 1
@@ -150,11 +153,13 @@ print("port 80:", sum(":80" in s.get("listen", []) for s in c["apps"]["http"]["s
   check "$f: read_header 10s, read_body 10m, write 20m, idle 2m, headers 32 KB, a server of its own on port 80" "$got" \
     "10000000000 600000000000 1200000000000 120000000000 32000
 port 80: 1"
-  # Each request counts, a refused one too: one each here, so the limit then lets 11 and 7 more through.
+  # A request that says it is too large (Content-Length) is refused with 413 before the per-address limits, and before
+  # the application is asked at all (Caddy 2.11's request_body), so it isn't counted: the limit then lets all 12 and 8
+  # through, and only the next one gets 429.
   check "$f: public page, 300 KB: 413" "$(post app.localhost /api/public/hr/form/t/submit 300000)" 413
   check "$f: sign-in route, 300 KB: 413" "$(post auth.localhost /application/o/token/ 300000)" 413
-  check "$f: sign-in route, over the limit: 429" "$(count "$(codes auth.localhost /application/o/token/ 12)" 429)" 1
-  check "$f: public page, over the limit: 429" "$(count "$(codes app.localhost /api/public/x 8)" 429)" 1
+  check "$f: sign-in route, over the limit: 429" "$(count "$(codes auth.localhost /application/o/token/ 13)" 429)" 1
+  check "$f: public page, over the limit: 429" "$(count "$(codes app.localhost /api/public/x 9)" 429)" 1
   if [ "$f" = Caddyfile.localca ]; then
     check "$f: the test inbox, 2 MB: 413" "$(post testmail.localhost /x 2000000 -u test:e2e-inbox)" 413
     check "$f: the test inbox, 100 KB: through" "$(post testmail.localhost /x 100000 -u test:e2e-inbox)" 200

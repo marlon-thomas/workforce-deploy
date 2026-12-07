@@ -7,16 +7,46 @@
 #   - github.com/mholt/caddy-ratelimit: the per-address limits every Caddyfile switches on with
 #     GATEWAY_PER_ADDRESS_LIMITS=on (bin/gateway-limits.sh; RUNBOOK §7a, "Flood limits at the gateway").
 #
-# Caddy 2.10: the duckdns plugin requires it (v0.5.0 needs caddy >= 2.10, go >= 1.24 — 2.8.4 builds fatal). Built and
-# published by .github/workflows/build-gateway.yml as ghcr.io/<owner>/workforce-deploy-gateway; installs run it by the
-# digest pinned in bin/lib/common.sh (GATEWAY_OWN_IMAGE), never by its tag.
-# Both images pinned by digest and each plugin by a released version (Workforce issues 53 and 519), so a rebuild makes
-# the same gateway.
-FROM caddy:2.10.2-builder@sha256:01668408cc26e2e00c9d067c30cb43b2ba14ad1f2808beda55503cb2a31f59dc AS builder
-ENV GOTOOLCHAIN=auto
+# Caddy 2.11.9 (the duckdns plugin needs caddy >= 2.10 and go >= 1.24; 2.8.4 builds fatal). The builder's own Go
+# (1.27.4; that image sets GOTOOLCHAIN=local) builds it, so the builder's digest fixes the toolchain too. Built and
+# published by .github/workflows/build-gateway.yml as ghcr.io/<owner>/workforce-deploy-gateway, scanned there with grype
+# (--only-fixed --fail-on high); installs run it by the digest pinned in bin/lib/common.sh (GATEWAY_OWN_IMAGE), never
+# by its tag.
+# Both images pinned by digest, each plugin by a released version and every raised module and package by an exact
+# version (Workforce issues 53 and 519), so a rebuild makes the same gateway or fails.
+FROM caddy:2.11.9-builder@sha256:cda07fe9d82728c7ac44d844306d435e98131423dc7b114f05a8a8ecfff94707 AS builder
+# Workforce issue 519: modules Caddy 2.11.9 brings in at versions with published fixes, raised in this build only, each
+# to the lowest version with the fix (xcaddy's go get only ever raises a module). golang.org/x/net is named by one of
+# its packages because the module's root holds none.
+#   golang.org/x/net                  v0.60.0 -> v0.62.0  GO-2026-6860 (high), GO-2026-6866
+#   github.com/klauspost/compress     v1.20.1 -> v1.20.2  GO-2026-6865 (high)
+#   go.opentelemetry.io/otel          v1.46.0 -> v1.47.0  GO-2026-6975
+#   go.opentelemetry.io/otel/sdk      v1.46.0 -> v1.47.0  GHSA-q7gw-24fr-5p69
+#   go.opentelemetry.io/otel/sdk/log  v0.22.0 -> v1.47.0  GHSA-q7gw-24fr-5p69
+#   go.opentelemetry.io/otel/trace    v1.46.0 -> v1.47.0  GHSA-q7gw-24fr-5p69
+# Drop a line once the Caddy pinned above brings that version or newer itself.
 RUN xcaddy build \
     --with github.com/caddy-dns/duckdns@v0.5.0 \
-    --with github.com/mholt/caddy-ratelimit@v0.1.0
+    --with github.com/mholt/caddy-ratelimit@v0.1.0 \
+    --with golang.org/x/net/http2@v0.62.0 \
+    --with github.com/klauspost/compress@v1.20.2 \
+    --with go.opentelemetry.io/otel@v1.47.0 \
+    --with go.opentelemetry.io/otel/sdk@v1.47.0 \
+    --with go.opentelemetry.io/otel/sdk/log@v1.47.0 \
+    --with go.opentelemetry.io/otel/trace@v1.47.0
 
-FROM caddy:2.10.2@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb
+FROM caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+# Workforce issue 519: the Alpine 3.24 packages of that base with published fixes, raised to the exact fixed versions.
+# Alpine keeps only the newest build of each, so this build fails rather than drifts once one moves on: then raise the
+# pin, or drop the line once the base above carries it. Busybox stays: the scripts run sh, wget and printenv in this
+# container (bin/gateway-limits.sh, bin/gateway-reload.sh). curl stays too: it has no finding with a fix.
+#   busybox, busybox-binsh, ssl_client  1.37.0-r31 -> 1.37.0-r32  CVE-2026-140044 (high)
+#   libcrypto3, libssl3                 3.5.9-r0   -> 3.5.10-r0   CVE-2026-124709, CVE-2026-107494 and others (high)
+#   zlib                                1.3.2-r1   -> 1.4-r0      CVE-2026-4738 (critical)
+RUN apk add --no-cache --upgrade \
+    busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
+    libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 \
+    zlib=1.4-r0
+# xcaddy (XCADDY_SETCAP=1 in the builder) gives the binary cap_net_bind_service=ep, and COPY keeps it: compose.yaml's
+# cap_add note.
 COPY --from=builder /usr/bin/caddy /usr/bin/caddy
