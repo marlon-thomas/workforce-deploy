@@ -3,9 +3,9 @@
 #
 # Appliances never run what this pushes by its tag: they run the digest pinned in bin/lib/common.sh
 # (GATEWAY_OWN_IMAGE), the same pin as compose.yaml's default and env.j2's, moved there by a reviewed change. So after
-# a build, copy the digest from this run's summary into those three (bin/check-hardening.py checks they agree) and
-# run bin/images-lock.py; bin/digest-check.py fails daily until it is moved. Every action is pinned to a commit (the
-# same commits the Workforce source repository's publish.yml uses).
+# a clean build and scan, copy the digest from this run's summary into those three (bin/check-hardening.py checks
+# they agree) and run bin/images-lock.py; bin/digest-check.py fails daily until it is moved. Every action is pinned to
+# a commit (the same commits the Workforce source repository's publish.yml uses).
 name: build-gateway
 on:
   workflow_dispatch:
@@ -32,6 +32,24 @@ jobs:
           context: ./gateway
           push: true
           tags: ghcr.io/${{ github.repository_owner }}/workforce-deploy-gateway:latest
+      # The one gateway every install runs is scanned before anyone pins it (Workforce issue 519). grype is checked
+      # against the SHA-256 the Workforce release pipeline pins for the same version (its install-release-tools.sh); the
+      # scan fails on any HIGH or CRITICAL finding that has a fix, and then no digest is offered for pinning.
+      - name: Vulnerability scan (grype)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          OWNER: ${{ github.repository_owner }}
+          GRYPE_VERSION: "0.121.0"
+          GRYPE_SHA256: "64e07133d3486115de647a66581461dccf5c732748a0a3119077395565f15519"
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest from the build: '$DIGEST'"; exit 1; }
+          work="$(mktemp -d)"
+          curl -fsSL --retry 3 -o "$work/grype.tgz" \
+            "https://github.com/anchore/grype/releases/download/v${GRYPE_VERSION}/grype_${GRYPE_VERSION}_linux_amd64.tar.gz"
+          echo "${GRYPE_SHA256}  $work/grype.tgz" | sha256sum -c --quiet - || { echo "::error::grype checksum mismatch"; exit 1; }
+          tar -xzf "$work/grype.tgz" -C "$work" grype
+          "$work/grype" "registry:ghcr.io/${OWNER}/workforce-deploy-gateway@${DIGEST}" --platform linux/amd64 \
+            --only-fixed --fail-on high
       - name: The digest to pin
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
