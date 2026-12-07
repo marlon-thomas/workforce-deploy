@@ -190,13 +190,15 @@ services:
     logging: *default-logging
 
   gateway:
-    image: ${GATEWAY_IMAGE:-caddy:2.8.4@sha256:226d1f059b75399fe19182893c7184591c07b97afc8dfcf44eeb80c9a77a530f}
+    # Workforce's own gateway (gateway/Dockerfile: caddy with the DuckDNS and rate-limit plugins), by the digest pinned in
+    # bin/lib/common.sh (GATEWAY_OWN_IMAGE), never by its tag; bin/check-hardening.py checks the two agree.
+    image: ${GATEWAY_IMAGE:-ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@sha256:b736e9ab216c9c241d405b96b0a6222dcba15f1b9e323a668030bb188cc5e80c}
     restart: unless-stopped
     user: "10100:10100"
     read_only: true
     tmpfs: ["/tmp:size=16m"]
     cap_drop: [ALL]
-    # Never held: stock caddy's binary carries this file capability, and Linux refuses to start a program whose file
+    # Never held: the caddy binary carries this file capability, and Linux refuses to start a program whose file
     # capability the container can't grant ("operation not permitted"). Ports 80 and 443 open without it (Docker lets
     # any user open low ports inside a container), and no-new-privileges keeps caddy from gaining it.
     cap_add: [NET_BIND_SERVICE]
@@ -216,8 +218,16 @@ services:
       # this stack's networks, loopback or everyone). Unset = none: 192.0.2.255/32 is TEST-NET-1, never a real peer,
       # because Caddy refuses an empty list. RUNBOOK §7a.
       GATEWAY_TRUSTED_PROXIES: ${GATEWAY_TRUSTED_PROXIES:-192.0.2.255/32}
-      # Only consumed by the duckdns gateway build (TLS_MODE=dns01); empty is
-      # harmless for the stock HTTP-01 image.
+      # Workforce issue 519 (RUNBOOK §7a, "Flood limits at the gateway"): per-address rate limits, on or off. Written
+      # into .env by bin/gateway-limits.sh alone, on only while the health check's "client addresses" row is OK; the
+      # time and size limits in every Caddyfile don't depend on it. Unset or empty = off.
+      GATEWAY_PER_ADDRESS_LIMITS: ${GATEWAY_PER_ADDRESS_LIMITS:-off}
+      # The limits, from each address: sign-in requests in any minute, the application's public pages in any minute,
+      # everything else in any 10 seconds (bin/lib/gateway-limits.sh checks them; the Caddyfiles' defaults are these).
+      GATEWAY_LIMIT_SIGN_IN_PER_MINUTE: ${GATEWAY_LIMIT_SIGN_IN_PER_MINUTE:-60}
+      GATEWAY_LIMIT_PUBLIC_PER_MINUTE: ${GATEWAY_LIMIT_PUBLIC_PER_MINUTE:-30}
+      GATEWAY_LIMIT_OTHER_PER_10S: ${GATEWAY_LIMIT_OTHER_PER_10S:-300}
+      # Only consumed by Caddyfile.duckdns (TLS_MODE=dns01); empty is harmless for the others.
       DUCKDNS_API_TOKEN: ${DUCKDNS_API_TOKEN:-}
       # The test inbox (TEST appliance only; gateway/Caddyfile.localca, bin/test-inbox.sh). Unused elsewhere.
       TEST_INBOX_HOSTNAME: ${TEST_INBOX_HOSTNAME:-testmail.localhost}

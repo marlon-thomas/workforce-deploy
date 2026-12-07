@@ -11,6 +11,8 @@
 #   6. start the new version, health check
 #   7. reload the gateway when the bundle's Caddyfile changed (bin/gateway-reload.sh); if that
 #      step fails the update itself stands: exit 4 = updated and healthy, gateway step failed
+#   8. the client-address check, then the gateway's per-address limits on or off by it (bin/gateway-limits.sh;
+#      Workforce issue 519); neither rolls anything back
 #   on failure at 5/6: restore the pre-update dump, re-pin the previous
 #   version, start it. Rolling back the image alone against a migrated schema
 #   is NOT a rollback. Never crosses major versions silently.
@@ -41,6 +43,11 @@ GTP_PROBLEM="$(gateway_proxies_problem)"
 # And the sign-in limits' settings (Workforce issue 462, contract R.3 and R.4).
 SIL_PROBLEM="$(sign_in_limits_problem)"
 [ -z "$SIL_PROBLEM" ] || { echo "$SIL_PROBLEM (RUNBOOK §7a). Nothing was changed."; exit 1; }
+# And the gateway's flood limits (Workforce issue 519).
+# shellcheck source=lib/gateway-limits.sh
+. ./bin/lib/gateway-limits.sh
+GL_PROBLEM="$(gateway_limits_problem)"
+[ -z "$GL_PROBLEM" ] || { echo "$GL_PROBLEM (RUNBOOK §7a, \"Flood limits at the gateway\"). Nothing was changed."; exit 1; }
 # Review of 15 November 2026, finding 17: CLIENT_ADDRESSES_CONFIRMED was the readiness check's only until this release;
 # the sign-in server now gives the narrow entries a workplace's higher cap. Said on every update, so nobody misses it.
 read -r SIL_SRC SIL_NET SIL_WIDE <<< "$(confirmed_limit_counts)"
@@ -133,7 +140,7 @@ ensure_secrets() {
 }
 ensure_secrets
 secret_modes   # existing installs: secrets created 0600 were unreadable to the app (common.sh)
-pin_gateway_image   # a .env from before Workforce issue 53 names the stock gateway by its tag alone (common.sh)
+pin_gateway_image   # a .env naming stock caddy, or another build of our gateway, gets this bundle's pin (common.sh)
 
 say "Backing up before touching anything…"
 ./bin/backup.sh --tag pre-update || fail "Backup failed — update aborted (nothing was changed)."
@@ -243,4 +250,8 @@ fi
 say "Client addresses…"
 if CA_WORDS="$(client_address_probe)"; then echo "     $CA_WORDS"
 else printf '\033[1;33m!!\033[0m %s\n' "$CA_WORDS — Workforce's Setup says \"not ready\" until it is fixed: RUNBOOK §7a."; fi
+# Workforce issue 519: per-address limits at the gateway on only while that check is OK and the gateway has the plugin.
+# Never rolls anything back: the time and size limits are on whatever it says.
+say "Gateway limits…"
+./bin/gateway-limits.sh || printf '\033[1;33m!!\033[0m %s\n' "The gateway's per-address limits aren't as they should be: see the lines above (RUNBOOK §7a, \"Flood limits at the gateway\")."
 say "Updated to $TARGET successfully. Your pre-update backup is kept in ./backups."

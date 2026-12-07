@@ -163,6 +163,16 @@ def reload_gateway(run):
         warn("this bundle predates bin/gateway-reload.sh — the gateway's configuration was not checked")
     else:
         ok(re.sub(r"^==> ", "", lines[-1]) if lines else "gateway checked")
+    # Workforce issue 519: the per-address limits on or off by the health check's "client addresses" row (update.sh
+    # does it itself). Never fails the deploy: the gateway runs either way, and the time and size limits are on.
+    rc, out = run(f"cd {WORKDIR} && if [ -x bin/gateway-limits.sh ]; then ./bin/gateway-limits.sh; "
+                  "else echo 'gateway-limits: not in this bundle'; fi")
+    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+    last = re.sub(r"^(==>|XX) +", "", lines[-1]) if lines else "gateway limits not checked"
+    if rc != 0:
+        warn(last)
+    elif "gateway-limits: not in this bundle" not in lines:
+        ok(last)
 
 
 def converge(run, target, ref=None):

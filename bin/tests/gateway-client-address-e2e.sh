@@ -11,7 +11,7 @@
 #   - a request with a forwarding header from a peer nobody named is marked X-Workforce-Forwarded: 1 (contract 2.3 b,
 #     fix round); one without, or from a named proxy, is not, and a client's own copy of the mark never passes.
 # Host names under .localhost, so Caddy issues its own certificates and never asks a public CA (Caddyfile.duckdns's
-# DNS-01 line needs a plugin the stock image lacks, so it is left out of that file's copy here; the rest is the file).
+# DNS-01 line would ask DuckDNS, so it is left out of that file's copy here; the rest is the file).
 # Needs Docker. Every container and network it makes is removed at the end. Exit 0 = all pass.
 #   ./bin/tests/gateway-client-address-e2e.sh
 set -uo pipefail

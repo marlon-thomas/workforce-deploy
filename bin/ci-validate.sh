@@ -16,6 +16,7 @@
 #   6. the release key: cosign.pub, once committed, is one public key, and no private key is
 #      tracked anywhere (Workforce issues 353 and 422)
 #   7. the hermetic shell self-tests in bin/tests/ (no Docker, no network)
+#   8. the gateway files: client addresses (Workforce issue 462) and flood limits (Workforce issue 519)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -268,6 +269,50 @@ for path in sys.argv[1:]:
 sys.exit(1 if failed else 0)
 PY
 [ "$RC" -ne 0 ] || echo "ok   every reverse_proxy imports client_address; every file trusts GATEWAY_TRUSTED_PROXIES only"
+
+echo "== flood limits: every gateway file"
+# Workforce issue 519 (RUNBOOK §7a, "Flood limits at the gateway"): every gateway file has the server time limits and
+# the header size limit, every site a request size limit and, right after client_forwarded, the switch's import; the
+# per-address limits are one snippet, the same in every file, and rate_limit appears nowhere else, so with the switch
+# off a gateway without the plugin still reads every file. bin/tests/gateway-limits-e2e.sh runs them on the gateway
+# image this bundle builds.
+python3 -I - gateway/Caddyfile* <<'PY' || bad "a gateway file doesn't have the flood limits as it must (Workforce issue 519)"
+import sys
+failed = False
+snippets = {}
+for path in sys.argv[1:]:
+    lines = [l.split("#", 1)[0].rstrip() if not l.lstrip().startswith("#") else "" for l in open(path, encoding="utf-8")]
+    text = "\n".join(lines)
+    for need in ("\t\ttimeouts {\n\t\t\tread_header 10s\n\t\t\tread_body 30s\n\t\t\twrite 2m\n\t\t\tidle 2m\n\t\t}",
+                 "\t\tmax_header_size 32KB", "(per_address_limits_on) {", "(per_address_limits_off) {\n}"):
+        if need not in text:
+            print("FAIL %s: no '%s'" % (path, need.strip().splitlines()[0])); failed = True
+    if "(per_address_limits_on) {" in text:
+        start = text.index("(per_address_limits_on) {")
+        end = text.index("\n}\n", start) + 2
+        snippets[path] = text[start:end]
+        if text.count("rate_limit") != snippets[path].count("rate_limit"):
+            print("FAIL %s: rate_limit outside the per_address_limits_on snippet" % path); failed = True
+    depth = 0
+    for i, line in enumerate(lines):
+        if depth == 0 and line.endswith("{") and not line.startswith("(") and line.strip() != "{":
+            body, d = [], 1
+            for l in lines[i + 1:]:
+                d += l.count("{") - l.count("}")
+                if d <= 0:
+                    break
+                body.append(l.strip())
+            body = [b for b in body if b]
+            if body[1:2] != ["import per_address_limits_{$GATEWAY_PER_ADDRESS_LIMITS:off}"]:
+                print("FAIL %s:%d: the site's second line isn't the per-address switch's import" % (path, i + 1)); failed = True
+            if not any(b.startswith("request_body") for b in body) or not any(b.startswith("max_size ") for b in body):
+                print("FAIL %s:%d: the site has no request size limit (request_body max_size)" % (path, i + 1)); failed = True
+        depth += line.count("{") - line.count("}")
+if len(set(snippets.values())) > 1:
+    print("FAIL the per_address_limits_on snippet differs between " + ", ".join(sorted(snippets))); failed = True
+sys.exit(1 if failed else 0)
+PY
+[ "$RC" -ne 0 ] || echo "ok   every gateway file: time, header and size limits; one per-address snippet behind the switch"
 
 echo "== self-tests"
 for t in bin/tests/*-test.sh; do

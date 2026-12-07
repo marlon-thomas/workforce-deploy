@@ -444,21 +444,13 @@ INV
       *)     GW_CADDYFILE="./gateway/Caddyfile" ;;
     esac
   fi
-  GW_IMAGE="${GATEWAY_IMAGE:-}"
-  if [ -z "$GW_IMAGE" ]; then
-    if [ "${TLS_MODE:-http01}" = "dns01" ] && [ "${SMOKE:-0}" = "0" ]; then
-      GW_IMAGE="$GATEWAY_DNS01_IMAGE"
-    else
-      GW_IMAGE="$GATEWAY_STOCK_IMAGE"
-    fi
-  fi
-  # A .env from before Workforce issue 53 names stock caddy by its tag alone: run again, the installer pins it.
-  # The DNS-01 build is ours and moves with each build, so it always runs this bundle's pin (common.sh).
+  # Workforce issue 519: every TLS mode runs Workforce's own gateway, by this bundle's pin (common.sh). A .env that
+  # names stock caddy (installs before issue 519; by its tag alone before issue 53) or another build of ours gets the
+  # pin when the installer runs again; any other image an operator chose is kept.
+  GW_IMAGE="${GATEWAY_IMAGE:-$GATEWAY_OWN_IMAGE}"
   case "$GW_IMAGE" in
-    ghcr.io/marlon-thomas/workforce-deploy-gateway|ghcr.io/marlon-thomas/workforce-deploy-gateway[:@]*)
-      GW_IMAGE="$GATEWAY_DNS01_IMAGE" ;;
-    *@sha256:*) ;;
-    caddy:*|docker.io/caddy:*|docker.io/library/caddy:*) GW_IMAGE="$GATEWAY_STOCK_IMAGE" ;;
+    ghcr.io/marlon-thomas/workforce-deploy-gateway|ghcr.io/marlon-thomas/workforce-deploy-gateway[:@]*) GW_IMAGE="$GATEWAY_OWN_IMAGE" ;;
+    caddy|caddy[:@]*|docker.io/caddy|docker.io/caddy[:@]*|docker.io/library/caddy|docker.io/library/caddy[:@]*) GW_IMAGE="$GATEWAY_OWN_IMAGE" ;;
   esac
   # Ansible's default callback prints every poll of an `until` wait as an alarming
   # "FAILED - RETRYING:" line — for the OIDC/blueprint health waits these are routine
@@ -509,6 +501,11 @@ INV
   WFV_ops_alert_from="${OPS_ALERT_FROM:-}" \
   WFV_ops_heartbeat_url="${OPS_HEARTBEAT_URL:-}" \
   WFV_gateway_trusted_proxies="${GATEWAY_TRUSTED_PROXIES:-}" \
+  WFV_gateway_rate_limits="${GATEWAY_RATE_LIMITS:-auto}" \
+  WFV_gateway_per_address_limits="${GATEWAY_PER_ADDRESS_LIMITS:-off}" \
+  WFV_gateway_limit_sign_in_per_minute="${GATEWAY_LIMIT_SIGN_IN_PER_MINUTE:-}" \
+  WFV_gateway_limit_public_per_minute="${GATEWAY_LIMIT_PUBLIC_PER_MINUTE:-}" \
+  WFV_gateway_limit_other_per_10s="${GATEWAY_LIMIT_OTHER_PER_10S:-}" \
   WFV_client_addresses_confirmed="${CLIENT_ADDRESSES_CONFIRMED:-}" \
   WFV_sign_in_workplace_source_limit="${SIGN_IN_WORKPLACE_SOURCE_LIMIT:-}" \
   WFV_sign_in_workplace_network_limit="${SIGN_IN_WORKPLACE_NETWORK_LIMIT:-}" \
@@ -942,6 +939,11 @@ if [ -f .env ]; then
     # And the sign-in limits' settings (Workforce issue 462, contract R.3 and R.4).
     SIL_PROBLEM="$(sign_in_limits_problem)"
     [ -z "$SIL_PROBLEM" ] || { echo "$SIL_PROBLEM (RUNBOOK §7a). Nothing was changed."; exit 1; }
+    # And the gateway's flood limits (Workforce issue 519).
+    # shellcheck source=lib/gateway-limits.sh
+    . ./bin/lib/gateway-limits.sh
+    GL_PROBLEM="$(gateway_limits_problem)"
+    [ -z "$GL_PROBLEM" ] || { echo "$GL_PROBLEM (RUNBOOK §7a, \"Flood limits at the gateway\"). Nothing was changed."; exit 1; }
     # ADMIN_PASSWORD for the playbook. The blueprint's user entry is state:created: it only applies to a NEW user
     # and never reverts an existing admin password. While the first install hasn't made `admin` (ADMIN_PENDING),
     # its password is needed: the one it generated and saved (Workforce issue 554), or the one typed, asked for
@@ -1152,20 +1154,12 @@ secret_modes
 mkdir -p actions/requests actions/results
 
 say "Writing configuration…"
-GATEWAY_IMAGE_DEFAULT="$GATEWAY_STOCK_IMAGE"
+# Workforce issue 519: one gateway image, Workforce's own, whatever the TLS mode (common.sh).
+GATEWAY_IMAGE_DEFAULT="$GATEWAY_OWN_IMAGE"
 GATEWAY_CADDYFILE_DEFAULT="./gateway/Caddyfile"
 case "${TLS_MODE:-http01}" in
-  dns01)
-    if [ "${SMOKE}" -eq 0 ]; then
-      GATEWAY_IMAGE_DEFAULT="$GATEWAY_DNS01_IMAGE"
-      GATEWAY_CADDYFILE_DEFAULT="./gateway/Caddyfile.duckdns"
-    fi ;;
-  certs)
-    if [ "${SMOKE}" -eq 0 ]; then
-      # Local-CA TLS needs no ACME DNS plugin — the stock image is enough.
-      GATEWAY_IMAGE_DEFAULT="$GATEWAY_STOCK_IMAGE"
-      GATEWAY_CADDYFILE_DEFAULT="./gateway/Caddyfile.localca"
-    fi ;;
+  dns01) [ "${SMOKE}" -eq 1 ] || GATEWAY_CADDYFILE_DEFAULT="./gateway/Caddyfile.duckdns" ;;
+  certs) [ "${SMOKE}" -eq 1 ] || GATEWAY_CADDYFILE_DEFAULT="./gateway/Caddyfile.localca" ;;
 esac
 # The test inbox is for the TEST appliance only (bin/lib/prod-guards.sh): refuse before anything is written.
 # shellcheck source=lib/prod-guards.sh
@@ -1179,6 +1173,11 @@ GTP_PROBLEM="$(gateway_proxies_problem)"
 # And the sign-in limits' settings (Workforce issue 462, contract R.3 and R.4).
 SIL_PROBLEM="$(sign_in_limits_problem)"
 [ -z "$SIL_PROBLEM" ] || { echo "$SIL_PROBLEM (RUNBOOK §7a). Nothing was changed."; exit 1; }
+# And the gateway's flood limits (Workforce issue 519).
+# shellcheck source=lib/gateway-limits.sh
+. ./bin/lib/gateway-limits.sh
+GL_PROBLEM="$(gateway_limits_problem)"
+[ -z "$GL_PROBLEM" ] || { echo "$GL_PROBLEM (RUNBOOK §7a, \"Flood limits at the gateway\"). Nothing was changed."; exit 1; }
 # Owner-only from the first byte: it holds the relay password and tokens (umask in a subshell of its own).
 ( umask 077 && cat > .env ) <<ENV
 ENV_NAME=${ENV_NAME:-prod}
@@ -1248,6 +1247,10 @@ DOCTOR_RC=0
 if [ "${SMOKE}" -eq 0 ]; then
   if CA_WORDS="$(client_address_probe)"; then echo "     $CA_WORDS"
   else warn "$CA_WORDS — Workforce's Setup says \"not ready\" until it is fixed: RUNBOOK §7a."; fi
+  # Workforce issue 519: per-address limits on only where that check is OK (a first install has no sign-ins yet, so
+  # they stay off until ./bin/update.sh or ./bin/gateway-limits.sh runs after people have signed in). Never fails
+  # the install: the time and size limits are on whatever it says.
+  ./bin/gateway-limits.sh || warn "The gateway's per-address limits weren't checked as they should be: see the lines above (RUNBOOK §7a, \"Flood limits at the gateway\")."
 fi
 if [ "${SMOKE}" -eq 1 ]; then
   ./bin/doctor.sh --gate --smoke || DOCTOR_RC=$?

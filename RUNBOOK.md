@@ -153,9 +153,9 @@ refused, and nothing is changed. `./bin/verify-image.sh <version>` makes the sam
 - cosign runs from its official image, pinned by digest (`bin/lib/signatures.sh`); nothing is
   installed on the server. It talks to the image registry only: no transparency log or other
   public service.
-- The DNS-01 gateway (`TLS_MODE=dns01`), which Workforce builds, runs by the digest pinned in
-  `bin/lib/common.sh` (`GATEWAY_DNS01_IMAGE`), never by its `latest` tag. `./bin/update.sh` moves
-  `.env` to the bundle's pin.
+- The gateway, which Workforce builds (Caddy with the DuckDNS and rate-limit plugins; every TLS mode runs it since
+  Workforce issue 519, stock caddy before), runs by the digest pinned in `bin/lib/common.sh` (`GATEWAY_OWN_IMAGE`),
+  never by its `latest` tag. `./bin/update.sh` moves `.env` to the bundle's pin, from stock caddy too.
 
 **A server installed before releases were signed** (0.2.129 and earlier) runs its version by
 its tag, and `./bin/doctor.sh` warns ("release signature"). That version was never signed, so
@@ -492,6 +492,64 @@ chown -R workforce_app_sa: "$d"
 sudo -u workforce_app_sa XDG_RUNTIME_DIR=/run/user/$(id -u workforce_app_sa) systemctl --user daemon-reload
 sudo -u workforce_app_sa XDG_RUNTIME_DIR=/run/user/$(id -u workforce_app_sa) systemctl --user restart docker
 ```
+
+### Flood limits at the gateway
+
+Workforce issue 519. The gateway keeps one visitor, or a few hundred deliberately slow connections, from tying up the
+server. Two kinds of limit:
+
+**Always on** (every Caddyfile, every site, whatever the switch below):
+
+| Limit | Value | Over it |
+| --- | --- | --- |
+| Time to send a request's headers | 10 seconds | connection closed |
+| Time to send the whole request, body included | 30 seconds (a 10 MB upload needs about 3 Mbit/s) | connection closed |
+| Time to answer, from the end of the headers | 2 minutes | connection closed |
+| A kept-alive connection with nothing to do | 2 minutes | closed |
+| A request's headers, cookies included | 32 KB | 431 |
+| Requests to the application | 13 MB (its largest upload is 12 MB) | 413 |
+| The application's public pages (`/api/public/*`) and the sign-in routes | 256 KB (small forms only, never a file) | 413 |
+| Other requests to the sign-in server | 13 MB | 413 |
+| Webmail | 25 MB (an attachment) | 413 |
+
+**Per address, behind a switch** (the `caddy-ratelimit` plugin of Workforce's own gateway image). Each address is
+counted across the whole server; over a limit the answer is `429 Too Many Requests` with `Retry-After` (seconds):
+
+| Requests from one address | Default | `.env` setting (range) |
+| --- | --- | --- |
+| to the sign-in routes (`/api/v3/flows/executor/*`, `/application/o/*`, `/oauth2/*`, `/login/*`) in any minute; one sign-in takes 6 to 10 | 60 | `GATEWAY_LIMIT_SIGN_IN_PER_MINUTE` (20 to 1000) |
+| to the application's public pages (`/api/public/*`: forgotten password, signing a contract, a new starter's form, PDF links, calendar feeds) in any minute | 30 | `GATEWAY_LIMIT_PUBLIC_PER_MINUTE` (10 to 1000) |
+| everything else, in any 10 seconds | 300 | `GATEWAY_LIMIT_OTHER_PER_10S` (50 to 2000) |
+
+- The address is the one the gateway decided (above): a forged `X-Forwarded-For` can't choose the bucket it is
+  counted in, and behind a proxy named in `GATEWAY_TRUSTED_PROXIES` each visitor is counted, not the proxy.
+- Private addresses (`10/8`, `172.16/12`, `192.168/16`, loopback, `fd00::/8`) are never counted: this server's own
+  containers reach the sign-in server through the gateway (the application and webmail turning sign-ins into tokens,
+  the health check), and would otherwise share one count. Staff on a private office network aren't counted either:
+  the limits are for the internet. An IPv6 address is counted on its own (not by its /64).
+- An office of many staff behind one internet address shares one count: raise the settings in `.env`, then
+  `./bin/update.sh <running version>`, which refuses a value out of range.
+
+**The switch.** On a server where every visitor reaches the gateway as one internal address (rootless Docker's default
+port driver, a load balancer nobody named), per-address limits would throttle everyone together. So
+`./bin/gateway-limits.sh` switches them on only while the health check's **client addresses** row (above) is OK and the
+gateway image has the plugin, and off otherwise. It writes the result into `.env` as `GATEWAY_PER_ADDRESS_LIMITS`
+(`on` or `off`; nothing else writes it) and, when that changes, recreates the gateway with it (a second or two without
+the gateway); if the gateway doesn't come back with them on, they go off again. `install.sh` and `update.sh` run it
+after their address check, and so does a deploy that changes no version. A first install has no sign-ins yet, so the
+limits stay off until the next `./bin/update.sh` (or `./bin/gateway-limits.sh`) after people have signed in.
+
+- `./bin/gateway-limits.sh --show` says what it would do and changes nothing.
+- `GATEWAY_RATE_LIMITS=off` in `.env` keeps the per-address limits off whatever the check says (`auto`, the default,
+  lets the check decide); then `./bin/gateway-limits.sh`.
+- `./bin/doctor.sh`, row **gateway limits**: OK when they are on (with the numbers); WARN when they are off though
+  the check is OK, or switched off in `.env`; SKIP while the client addresses row isn't OK yet, or while the gateway
+  image has no rate-limit plugin (the gateway pin before its first build with it); FAIL when they are on
+  while that row isn't OK (they may be throttling everyone: `./bin/gateway-limits.sh` switches them off), or when a
+  setting is out of range.
+- The appliance controller doesn't switch them yet: under it they stay off, and the row says so.
+- Later (ADR-0047, proposed): live screen updates over Server-Sent Events will need the 2-minute answer limit lifted
+  on their one route.
 
 ## 7b. Server alerts (health watch)
 

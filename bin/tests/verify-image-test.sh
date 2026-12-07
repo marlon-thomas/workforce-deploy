@@ -154,22 +154,26 @@ check "pin: one line" "$(grep -c '^APP_DIGEST=' .env)" 1
 pin_app_digest "sha256:nope; rm -rf /"; check "pin: not a digest, refused" "$?" 1
 check "pin: not a digest, .env untouched" "$(grep '^APP_DIGEST=' .env)" "APP_DIGEST=$OTHER"
 
-# --- common.sh: the DNS-01 gateway runs by this bundle's pin; the same-version hint knows an unsigned install
+# --- common.sh: every install runs our own gateway by this bundle's pin (Workforce issue 519); the same-version hint
+# knows an unsigned install
 # shellcheck source=../lib/common.sh
 . "$HERE/../lib/common.sh"
-pinned=no; [[ "$GATEWAY_DNS01_IMAGE" =~ ^ghcr\.io/marlon-thomas/workforce-deploy-gateway:latest@sha256:[0-9a-f]{64}$ ]] && pinned=yes
-check "DNS-01 gateway pinned by digest" "$pinned" yes
+pinned=no; [[ "$GATEWAY_OWN_IMAGE" =~ ^ghcr\.io/marlon-thomas/workforce-deploy-gateway:latest@sha256:[0-9a-f]{64}$ ]] && pinned=yes
+check "own gateway pinned by digest" "$pinned" yes
 for old in "ghcr.io/marlon-thomas/workforce-deploy-gateway:latest" "ghcr.io/marlon-thomas/workforce-deploy-gateway" \
-           "ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@$D"; do
+           "ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@$D" "caddy:2.8.4" "caddy" \
+           "caddy:2.8.4@sha256:226d1f059b75399fe19182893c7184591c07b97afc8dfcf44eeb80c9a77a530f" \
+           "docker.io/library/caddy:2.10.2" "docker.io/caddy@$D"; do
   printf 'GATEWAY_IMAGE=%s\nAPP_VERSION=1.2.3\n' "$old" > .env
   pin_gateway_image >/dev/null
-  check "DNS-01 gateway repinned from $old" "$(grep '^GATEWAY_IMAGE=' .env)" "GATEWAY_IMAGE=$GATEWAY_DNS01_IMAGE"
+  check "gateway repinned from $old" "$(grep '^GATEWAY_IMAGE=' .env)" "GATEWAY_IMAGE=$GATEWAY_OWN_IMAGE"
+  check "gateway repinned from $old: the rest of .env kept" "$(grep -c '^APP_VERSION=1.2.3$' .env)" 1
 done
-printf 'GATEWAY_IMAGE=%s\n' "$GATEWAY_DNS01_IMAGE" > .env
-check "DNS-01 gateway already pinned: nothing said" "$(pin_gateway_image)" ""
-printf 'GATEWAY_IMAGE=%s\n' "$GATEWAY_STOCK_IMAGE" > .env
+printf 'GATEWAY_IMAGE=%s\n' "$GATEWAY_OWN_IMAGE" > .env
+check "own gateway already pinned: nothing said" "$(pin_gateway_image)" ""
+printf 'GATEWAY_IMAGE=registry.example.org/caddy-custom@%s\n' "$D" > .env
 pin_gateway_image >/dev/null
-check "stock gateway left alone" "$(grep '^GATEWAY_IMAGE=' .env)" "GATEWAY_IMAGE=$GATEWAY_STOCK_IMAGE"
+check "an operator's own image left alone" "$(grep '^GATEWAY_IMAGE=' .env)" "GATEWAY_IMAGE=registry.example.org/caddy-custom@$D"
 check "same version, signed install" "$(APP_DIGEST="$D" APP_VERSION=1.2.3 same_version_fix)" "./bin/update.sh 1.2.3"
 contains "same version, unsigned install" "$(APP_DIGEST='' APP_VERSION=1.2.3 same_version_fix)" "<first signed release>"
 

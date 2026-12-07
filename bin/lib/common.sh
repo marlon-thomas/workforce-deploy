@@ -318,11 +318,33 @@ alert_address_problems() {
   done
 }
 
-# ------------------------------------------------------------------ the stock gateway image
-# GATEWAY_IMAGE in .env wins over compose.yaml's default, so the pin has to be in .env as well (Workforce issue 53):
-# install.sh writes this one, and pin_gateway_image repins a .env written before it (update.sh). It is the same as
-# the default in compose.yaml and ansible/roles/workforce/templates/env.j2; bin/check-hardening.py checks that.
-GATEWAY_STOCK_IMAGE="caddy:2.8.4@sha256:226d1f059b75399fe19182893c7184591c07b97afc8dfcf44eeb80c9a77a530f"
+# ------------------------------------------------------------------ the gateway image
+# Every install runs Workforce's own gateway (Workforce issue 519; production ran stock caddy 2.8.4 before, which has no
+# rate limits): caddy with the DuckDNS plugin (TLS_MODE=dns01) and caddy-ratelimit (the per-address limits,
+# bin/gateway-limits.sh), built from gateway/Dockerfile by .github/workflows/build-gateway.yml. It terminates all TLS
+# and holds the DuckDNS token, and anything that can push to the package can move its tag, so it runs by this digest,
+# never by `latest` (Workforce issue 422's review). GATEWAY_IMAGE in .env wins over compose.yaml's default, so the pin is
+# in .env as well (Workforce issue 53): install.sh writes it, and pin_gateway_image repins a .env that names stock caddy
+# or another build of ours (update.sh). The same pin is compose.yaml's default and the one in
+# ansible/roles/workforce/templates/env.j2; bin/check-hardening.py checks all three agree.
+# After a rebuild, take the digest from the build-gateway run's summary and move it into all three in one reviewed
+# change, then run bin/images-lock.py (images.lock). bin/digest-check.py fails daily while `latest` names other bytes.
+# Workforce issue 519: this digest is still the build of 210419d (run 42611283067), with the DuckDNS plugin only. Until
+# it moves to the first build with caddy-ratelimit, bin/gateway-limits.sh keeps the per-address limits off ("the
+# gateway image has no rate-limit plugin"); the time and size limits work on it already.
+GATEWAY_OWN_IMAGE="ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@sha256:b736e9ab216c9c241d405b96b0a6222dcba15f1b9e323a668030bb188cc5e80c"
+
+# pin_gateway_image — a .env that names stock caddy (any tag or digest: installs before issue 519, and by its tag alone
+# before issue 53) or our own gateway any other way than this bundle's pin (by tag alone, or an older digest) gets
+# this bundle's pin. Anything else is left as it is.
+pin_gateway_image() {
+  [ -f .env ] || return 0
+  if grep -qE '^GATEWAY_IMAGE=((docker\.io/(library/)?)?caddy([:@]|$)|ghcr\.io/marlon-thomas/workforce-deploy-gateway([:@]|$))' .env \
+     && ! grep -qxF "GATEWAY_IMAGE=${GATEWAY_OWN_IMAGE}" .env; then
+    sed -i "s|^GATEWAY_IMAGE=.*|GATEWAY_IMAGE=${GATEWAY_OWN_IMAGE}|" .env
+    echo "Pinned the gateway image in .env by its digest: Workforce's own gateway, ${GATEWAY_OWN_IMAGE##*@}"
+  fi
+}
 
 # ------------------------------------------------------------------ re-running the same version
 # same_version_fix — what to run to re-apply the settings with the version this server runs. Workforce issue 422:
@@ -333,31 +355,6 @@ same_version_fix() {
     echo "./bin/update.sh ${APP_VERSION:-<running version>}"
   else
     echo "./bin/update.sh <first signed release> (this server was installed before releases were signed, so its own version is refused; after that update, ./bin/update.sh <running version> works)"
-  fi
-}
-
-# ------------------------------------------------------------------ the DNS-01 gateway image
-# TLS_MODE=dns01's gateway: caddy with the DuckDNS plugin, built from gateway/Dockerfile by
-# .github/workflows/build-gateway.yml. It terminates all TLS and holds the DuckDNS token, and anything that can
-# push to the package can move its tag, so it runs by this digest, never by `latest` (Workforce issue 422's
-# review). The digest is the one that workflow's run on main (210419d, run 42611283067) pushed; after a rebuild,
-# take the digest from the run's summary and move it here in a reviewed change. bin/digest-check.py fails daily
-# while `latest` names other bytes than this pin.
-GATEWAY_DNS01_IMAGE="ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@sha256:b736e9ab216c9c241d405b96b0a6222dcba15f1b9e323a668030bb188cc5e80c"
-
-# pin_gateway_image — a .env that names stock caddy by its tag alone (installs before issue 53: caddy:2.8.4) gets
-# the pinned image, and one that names the DNS-01 build any other way than this bundle's pin (by tag alone, or
-# an older digest) gets this bundle's pin. Anything else is left as it is.
-pin_gateway_image() {
-  [ -f .env ] || return 0
-  if grep -qE '^GATEWAY_IMAGE=(docker\.io/(library/)?)?caddy:[^@]*$' .env; then
-    sed -i "s|^GATEWAY_IMAGE=.*|GATEWAY_IMAGE=${GATEWAY_STOCK_IMAGE}|" .env
-    echo "Pinned the gateway image in .env by its digest: ${GATEWAY_STOCK_IMAGE%%@*}"
-  fi
-  if grep -qE '^GATEWAY_IMAGE=ghcr\.io/marlon-thomas/workforce-deploy-gateway([:@]|$)' .env \
-     && ! grep -qxF "GATEWAY_IMAGE=${GATEWAY_DNS01_IMAGE}" .env; then
-    sed -i "s|^GATEWAY_IMAGE=.*|GATEWAY_IMAGE=${GATEWAY_DNS01_IMAGE}|" .env
-    echo "Pinned the DNS-01 gateway image in .env by its digest: ${GATEWAY_DNS01_IMAGE##*@}"
   fi
 }
 

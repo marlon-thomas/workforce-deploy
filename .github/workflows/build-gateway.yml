@@ -1,11 +1,11 @@
-# build-gateway — the Caddy+DuckDNS plugin image (TLS_MODE=dns01 fallback for
-# appliances that cannot do HTTP-01). Machinery, built here since ADR-0010.
+# build-gateway — Workforce's own gateway image, which every install runs (Workforce issue 519): Caddy with the
+# DuckDNS plugin (TLS_MODE=dns01) and caddy-ratelimit (the per-address limits). Machinery, built here since ADR-0010.
 #
-# Appliances never run what this pushes by its tag: they run the digest pinned in
-# bin/lib/common.sh (GATEWAY_DNS01_IMAGE), moved there by a reviewed change. So after
-# a build, copy the digest from this run's summary into that pin; bin/digest-check.py
-# fails daily until it is moved. Every action is pinned to a commit (the same commits
-# the Workforce source repository's publish.yml uses).
+# Appliances never run what this pushes by its tag: they run the digest pinned in bin/lib/common.sh
+# (GATEWAY_OWN_IMAGE), the same pin as compose.yaml's default and env.j2's, moved there by a reviewed change. So after
+# a build, copy the digest from this run's summary into those three (bin/check-hardening.py checks they agree) and
+# run bin/images-lock.py; bin/digest-check.py fails daily until it is moved. Every action is pinned to a commit (the
+# same commits the Workforce source repository's publish.yml uses).
 name: build-gateway
 on:
   workflow_dispatch:
@@ -39,7 +39,8 @@ jobs:
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest from the build: '$DIGEST'"; exit 1; }
           {
             echo "### workforce-deploy-gateway built"
-            echo "Pin it in bin/lib/common.sh, in a reviewed change:"
+            echo "Pin it in a reviewed change: bin/lib/common.sh, compose.yaml's gateway default and env.j2's default,"
+            echo "then images.lock (bin/images-lock.py):"
             echo
-            echo "\`GATEWAY_DNS01_IMAGE=\"ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@${DIGEST}\"\`"
+            echo "\`GATEWAY_OWN_IMAGE=\"ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@${DIGEST}\"\`"
           } >> "$GITHUB_STEP_SUMMARY"

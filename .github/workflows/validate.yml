@@ -63,6 +63,11 @@ jobs:
       # applied twice), signing in through its real flow executor and the real gateway. One live authentik at a time.
       - name: Client addresses through every gateway file (the pinned Caddy)
         run: ./bin/tests/gateway-client-address-e2e.sh
+      # Workforce issue 519: the flood limits (time, header and size limits; per-address rate limits behind their switch,
+      # with 429 and Retry-After, named proxies and private addresses) on the gateway image gateway/Dockerfile builds,
+      # before build-gateway.yml publishes it.
+      - name: Flood limits through every gateway file (the gateway image built here)
+        run: ./bin/tests/gateway-limits-e2e.sh
       - name: Wrong passwords, the throttle, unlocks and reset-admin.sh on a live authentik (the pin, through the gateway)
         run: |
           python3 -c 'import jinja2' 2>/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q python3-jinja2; }

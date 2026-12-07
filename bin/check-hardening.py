@@ -4,7 +4,7 @@
 Usage: check-hardening.py <resolved.json>...
   Each file is `docker compose config --format json` for compose.yaml (with one overlay or none, every profile on).
   bin/ci-validate.sh runs it. It also reads, in this repo, the literal image references in bin/ and ansible/ and the
-  gateway's Dockerfile, and the three copies of the stock gateway image. Prints a FAIL line for each problem; exit 1.
+  gateway's Dockerfile, and the three copies of the gateway image pin. Prints a FAIL line for each problem; exit 1.
 
 Every service in compose.yaml has:
   - an image pinned by digest (name:tag@sha256:...), except the suite image, which moves with APP_VERSION;
@@ -53,8 +53,8 @@ CAPS = {
 SOCKET_ALLOWED = {"backup"}
 
 # Our own image that moves with each release rather than by a pin here: the suite (APP_VERSION), which runs by the
-# digest the release key signed (APP_DIGEST, bin/lib/signatures.sh). The DNS-01 gateway build is pinned by digest
-# like any other image (GATEWAY_DNS01_IMAGE in bin/lib/common.sh).
+# digest the release key signed (APP_DIGEST, bin/lib/signatures.sh). Our own gateway build is pinned by digest
+# like any other image (GATEWAY_OWN_IMAGE in bin/lib/common.sh).
 OWN_MOVING = ("ghcr.io/marlon-thomas/workforce-suite",)
 
 PINNED = re.compile(r"@sha256:[0-9a-f]{64}$")
@@ -154,19 +154,19 @@ def check_literals():
                         fail(f"{rel}:{n}", f"image {ref} is not pinned by digest")
 
 
-def check_stock_gateway():
+def check_gateway_pin():
     def grab(rel, pat):
         with open(os.path.join(REPO, rel), encoding="utf-8") as f:
             m = re.search(pat, f.read())
         return m.group(1) if m else None
     copies = {
         "compose.yaml": grab("compose.yaml", r"\$\{GATEWAY_IMAGE:-([^}]+)\}"),
-        "bin/lib/common.sh": grab("bin/lib/common.sh", r'GATEWAY_STOCK_IMAGE="([^"]+)"'),
+        "bin/lib/common.sh": grab("bin/lib/common.sh", r'GATEWAY_OWN_IMAGE="([^"]+)"'),
         "ansible/roles/workforce/templates/env.j2": grab("ansible/roles/workforce/templates/env.j2",
                                                          r"gateway_image\s*\|\s*default\('([^']+)'"),
     }
     if None in copies.values() or len(set(copies.values())) != 1:
-        fail("stock gateway image", "compose.yaml, bin/lib/common.sh and env.j2 must name the same pinned image: "
+        fail("gateway image", "compose.yaml, bin/lib/common.sh and env.j2 must name the same pinned image: "
              + ", ".join(f"{k}={v}" for k, v in copies.items()))
 
 
@@ -176,7 +176,7 @@ def main(argv):
     for path in argv:
         check_resolved(path)
     check_literals()
-    check_stock_gateway()
+    check_gateway_pin()
     for p in problems:
         print(p)
     return 1 if problems else 0

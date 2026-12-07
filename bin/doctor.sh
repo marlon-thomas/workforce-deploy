@@ -453,6 +453,34 @@ case "$CA_STATE" in
   fail) oprow "client addresses" fail "$CA_DETAIL" ;;
   *) row "client addresses" "$CA_STATE" "$CA_DETAIL" ;;
 esac
+# --- gateway limits (Workforce issue 519; RUNBOOK §7a, "Flood limits at the gateway"). Every Caddyfile always limits how
+# long a request may take and how large it may be. The per-address rate limits are on only while the row above is OK
+# and the gateway has the plugin: bin/gateway-limits.sh switches them (GATEWAY_PER_ADDRESS_LIMITS in .env), after every
+# install and update. On while that row isn't OK, they may throttle everyone together: FAIL.
+# shellcheck source=lib/gateway-limits.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/gateway-limits.sh"
+GL_PROBLEM="$(gateway_limits_problem)"
+GL_ON="${GATEWAY_PER_ADDRESS_LIMITS:-off}"
+if [ -n "$GL_PROBLEM" ]; then
+  oprow "gateway limits" fail "${GL_PROBLEM}: the gateway would refuse its configuration when it next starts (RUNBOOK §7a)"
+elif [ "$GL_ON" = on ] && [ "$CA_STATE" != ok ]; then
+  oprow "gateway limits" fail "per-address limits are on, but the client addresses check isn't OK: they may throttle everyone together. ./bin/gateway-limits.sh switches them off (RUNBOOK §7a)"
+elif [ "$GL_ON" = on ]; then
+  row "gateway limits" ok "per-address limits on ($(gateway_limits_words)); time and size limits on"
+elif [ "${GATEWAY_RATE_LIMITS:-auto}" = off ]; then
+  row "gateway limits" warn "per-address limits switched off in .env (GATEWAY_RATE_LIMITS=off); time and size limits on"
+elif under_controller; then
+  row "gateway limits" skip "per-address limits off: the appliance controller doesn't switch them yet; time and size limits on"
+elif [ "$CA_STATE" = ok ]; then
+  GL_MODS="$(docker compose exec -T gateway caddy list-modules 2>/dev/null || true)"
+  if [ "$(printf '%s\n' "$GL_MODS" | grep -cx 'http.handlers.rate_limit' || true)" -gt 0 ]; then
+    row "gateway limits" warn "per-address limits off, though each person's own address reaches the gateway: ./bin/gateway-limits.sh switches them on; time and size limits on"
+  else
+    row "gateway limits" skip "per-address limits off until the gateway image has the rate-limit plugin (an update to a bundle that pins Workforce's own gateway with it brings it); time and size limits on"
+  fi
+else
+  row "gateway limits" skip "per-address limits off until the client addresses row is OK (they would throttle everyone together); time and size limits on"
+fi
 case "$PORT_DRIVER" in
   slirp4netns) row "port driver" ok "rootless Docker keeps clients' addresses (slirp4netns)" ;;
   builtin)
