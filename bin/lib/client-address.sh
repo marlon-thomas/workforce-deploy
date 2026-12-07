@@ -359,7 +359,8 @@ for n, c, d in outside[:500]:
 # sign-in server reads it too, more narrowly (confirmed_limit_counts): an entry no wider than one connection's
 # neighbourhood (an IPv4 /24, an IPv6 /64) makes the connections in it workplace ones (a higher, still bounded, cap:
 # SIGN_IN_WORKPLACE_SOURCE_LIMIT); an IPv6 /48 to /63 makes its /48 a workplace network; anything wider raises no
-# limit. Never read by the gateway, and it never lets anyone in.
+# limit. The gateway's per-address limits (Workforce issue 519) skip the same narrow entries (bin/lib/gateway-limits.sh,
+# GATEWAY_LIMIT_EXEMPT): an office behind one address isn't one visitor. It never lets anyone in.
 client_address_confirmed() {
   local c list="${CLIENT_ADDRESSES_CONFIRMED:-}"
   for c in ${list//,/ }; do

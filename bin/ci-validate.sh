@@ -234,8 +234,9 @@ echo "== client addresses: every gateway file"
 # Workforce issue 462 (contract 2.1 and 2.3 c): the gateway alone decides a client's address. Each gateway file has
 # the servers block (trusted proxies from GATEWAY_TRUSTED_PROXIES, read strictly, X-Forwarded-For only), every
 # reverse_proxy imports client_address (one X-Forwarded-For, every other client header removed), and every site
-# imports client_forwarded (the mark for forwarding by a peer nobody named). bin/tests/gateway-client-address-e2e.sh
-# runs them on the pinned Caddy.
+# imports client_forwarded (the mark for forwarding by a peer nobody named), except the http:// site, which only
+# redirects to HTTPS and proxies nothing (the flood-limits check below holds it to that).
+# bin/tests/gateway-client-address-e2e.sh runs them on the pinned Caddy.
 python3 -I - gateway/Caddyfile* <<'PY' || bad "a gateway file doesn't decide client addresses as it must (contract 2.1)"
 import re, sys
 failed = False
@@ -251,7 +252,7 @@ for path in sys.argv[1:]:
     for i, line in enumerate(lines):
         if depth == 0 and line.endswith("{") and not line.startswith("(") and line.strip() != "{":
             nxt = next((l.strip() for l in lines[i + 1:] if l.strip()), "")
-            if nxt != "import client_forwarded":
+            if nxt != "import client_forwarded" and not line.startswith("http:// "):
                 print("FAIL %s:%d: the site doesn't begin with 'import client_forwarded'" % (path, i + 1)); failed = True
         m = re.match(r"^\s*reverse_proxy\s+\S+(.*)$", line)
         if m:
@@ -272,10 +273,11 @@ PY
 
 echo "== flood limits: every gateway file"
 # Workforce issue 519 (RUNBOOK §7a, "Flood limits at the gateway"): every gateway file has the server time limits and
-# the header size limit, every site a request size limit and, right after client_forwarded, the switch's import; the
-# per-address limits are one snippet, the same in every file, and rate_limit appears nowhere else, so with the switch
-# off a gateway without the plugin still reads every file. bin/tests/gateway-limits-e2e.sh runs them on the gateway
-# image this bundle builds.
+# the header size limit, every site a request size limit and, right after client_forwarded, the switch's import and
+# the refusals in words; the per-address limits are one snippet, the same in every file, and rate_limit appears nowhere
+# else, so with the switch off a gateway without the plugin still reads every file. Every file with automatic HTTPS
+# has its own http:// site, which only redirects, so port 80 takes the time limits too. bin/tests/gateway-limits-e2e.sh
+# runs them on the gateway image this bundle builds.
 python3 -I - gateway/Caddyfile* <<'PY' || bad "a gateway file doesn't have the flood limits as it must (Workforce issue 519)"
 import sys
 failed = False
@@ -283,8 +285,9 @@ snippets = {}
 for path in sys.argv[1:]:
     lines = [l.split("#", 1)[0].rstrip() if not l.lstrip().startswith("#") else "" for l in open(path, encoding="utf-8")]
     text = "\n".join(lines)
-    for need in ("\t\ttimeouts {\n\t\t\tread_header 10s\n\t\t\tread_body 30s\n\t\t\twrite 2m\n\t\t\tidle 2m\n\t\t}",
-                 "\t\tmax_header_size 32KB", "(per_address_limits_on) {", "(per_address_limits_off) {\n}"):
+    for need in ("\t\ttimeouts {\n\t\t\tread_header 10s\n\t\t\tread_body 10m\n\t\t\twrite 20m\n\t\t\tidle 2m\n\t\t}",
+                 "\t\tmax_header_size 32KB", "(per_address_limits_on) {", "(per_address_limits_off) {\n}",
+                 "(gateway_refusals) {\n\thandle_errors 429 {", "\thandle_errors 413 {"):
         if need not in text:
             print("FAIL %s: no '%s'" % (path, need.strip().splitlines()[0])); failed = True
     if "(per_address_limits_on) {" in text:
@@ -293,6 +296,9 @@ for path in sys.argv[1:]:
         snippets[path] = text[start:end]
         if text.count("rate_limit") != snippets[path].count("rate_limit"):
             print("FAIL %s: rate_limit outside the per_address_limits_on snippet" % path); failed = True
+    auto_https = "auto_https off" not in text
+    if auto_https and "\nhttp:// {\n\tredir https://{host}{uri} 308\n}\n" not in text:
+        print("FAIL %s: no http:// site of its own redirecting to HTTPS (port 80 would miss the time limits)" % path); failed = True
     depth = 0
     for i, line in enumerate(lines):
         if depth == 0 and line.endswith("{") and not line.startswith("(") and line.strip() != "{":
@@ -303,8 +309,13 @@ for path in sys.argv[1:]:
                     break
                 body.append(l.strip())
             body = [b for b in body if b]
-            if body[1:2] != ["import per_address_limits_{$GATEWAY_PER_ADDRESS_LIMITS:off}"]:
-                print("FAIL %s:%d: the site's second line isn't the per-address switch's import" % (path, i + 1)); failed = True
+            if line.startswith("http:// "):
+                if body != ["redir https://{host}{uri} 308"]:
+                    print("FAIL %s:%d: the http:// site does more than redirect to HTTPS" % (path, i + 1)); failed = True
+                depth += line.count("{") - line.count("}")
+                continue
+            if body[1:3] != ["import per_address_limits_{$GATEWAY_PER_ADDRESS_LIMITS:off}", "import gateway_refusals"]:
+                print("FAIL %s:%d: the site's second and third lines aren't the per-address switch's and the refusals' imports" % (path, i + 1)); failed = True
             if not any(b.startswith("request_body") for b in body) or not any(b.startswith("max_size ") for b in body):
                 print("FAIL %s:%d: the site has no request size limit (request_body max_size)" % (path, i + 1)); failed = True
         depth += line.count("{") - line.count("}")
@@ -312,7 +323,7 @@ if len(set(snippets.values())) > 1:
     print("FAIL the per_address_limits_on snippet differs between " + ", ".join(sorted(snippets))); failed = True
 sys.exit(1 if failed else 0)
 PY
-[ "$RC" -ne 0 ] || echo "ok   every gateway file: time, header and size limits; one per-address snippet behind the switch"
+[ "$RC" -ne 0 ] || echo "ok   every gateway file: time, header and size limits, port 80 too; refusals in words; one per-address snippet behind the switch"
 
 echo "== self-tests"
 for t in bin/tests/*-test.sh; do

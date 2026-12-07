@@ -12,18 +12,24 @@
 		trusted_proxies static {$GATEWAY_TRUSTED_PROXIES:192.0.2.255/32}
 		trusted_proxies_strict
 		client_ip_headers X-Forwarded-For
-		# Workforce issue 519: no connection holds the gateway, or the application's 200 worker threads behind it, for
-		# long (a few hundred deliberately slow uploads were enough). Every site, always on, whatever the switch below.
-		#   read_header  10s  to send a request's headers
-		#   read_body    30s  to send the whole request, body included (a 10 MB upload needs about 3 Mbit/s)
-		#   write        2m   to answer, counted from the end of the headers (the slowest report or export included)
+		# Workforce issue 519: how long one connection may hold the gateway. Every site, always on, whatever the switch
+		# below (RUNBOOK §7a, "Flood limits at the gateway").
+		#   read_header  10s  to send a request's headers: a sender that dribbles them out is cut off
+		#   read_body    10m  to send the whole request, body included: the largest upload, webmail's 25 MB attachment,
+		#                     on a link of 0.35 Mbit/s (the application's 12 MB on 0.17 Mbit/s). Shorter cuts off ordinary
+		#                     uploads from phones and ADSL lines
+		#   write        20m  to answer, counted from the end of the headers, so an upload's own time counts too. Above
+		#                     the application's longest request, an assistant answer (AssistantService: up to 8 model
+		#                     calls of up to 2 minutes each, 16 minutes): never below that, and above read_body
 		#   idle         2m   a kept-alive connection with nothing to do
-		# ADR-0047 (proposed): live screen updates over Server-Sent Events hold one answer open far longer than `write`;
+		# These bound the gateway's own connections. A slow or withheld upload still holds one of the application's worker
+		# threads for as long as read_body allows; only the application can stop that (Workforce issue 579; RUNBOOK §7a).
+		# ADR-0047 (proposed): live screen updates over Server-Sent Events hold one answer open longer than `write`;
 		# that one route will need the write limit lifted when it is built.
 		timeouts {
 			read_header 10s
-			read_body 30s
-			write 2m
+			read_body 10m
+			write 20m
 			idle 2m
 		}
 		# A request's headers, cookies included: the application itself takes 8 KB (Caddy's own default is 1 MB).
@@ -70,62 +76,110 @@
 # where every visitor reaches the gateway as one internal address, a per-address limit would throttle them together.
 #   - The address is {client_ip}: the connection's own or, from a proxy named in GATEWAY_TRUSTED_PROXIES, the first
 #     X-Forwarded-For entry from the right that isn't one (strict, above), so a forged header can't pick its bucket.
+#     An IPv6 address counts as its /64 (wf_rate_key, below): one host can take any address in its /64.
 #   - Counted across the whole server: every site shares a zone of the same name.
-#   - Over a limit: 429 Too Many Requests, with Retry-After saying in seconds when to try again.
+#   - Over a limit: 429 Too Many Requests, with Retry-After saying in seconds when to try again (and a line of words:
+#     gateway_refusals, below).
 #   - Never counted: private addresses (private_ranges). This server's own containers reach the sign-in server through
 #     the gateway (the application and webmail turning sign-ins into tokens, the health check) and would otherwise
 #     share one bucket; staff on a private office network aren't counted either. The limits are for the internet.
+#     Nor the operator's own offices: GATEWAY_LIMIT_EXEMPT, the narrow entries of CLIENT_ADDRESSES_CONFIRMED (an IPv4
+#     /24 or an IPv6 /64 at most), written by bin/gateway-limits.sh; 192.0.2.255/32 (TEST-NET-1, never a real client)
+#     when there are none. An office of staff behind one address would otherwise count as one visitor.
+#   - Memory: the plugin keeps, for each address it has seen in a zone, room for every request the zone allows, until
+#     the address has been quiet for the zone's window and then sweep_interval. Hence short windows: about 5 KB for an
+#     address seen in all three zones at the defaults, 22 KB at the highest settings, forgotten within 30 seconds.
 # The settings, from .env (whole numbers, checked by bin/gateway-limits.sh; the defaults in brackets):
-#   GATEWAY_LIMIT_SIGN_IN_PER_MINUTE  [60]   requests from one address in any minute to the sign-in routes: authentik's
-#                                            flow API and its OAuth endpoints. One person's sign-in takes 6 to 10.
-#   GATEWAY_LIMIT_PUBLIC_PER_MINUTE   [30]   ... to the application's public pages (/api/public/*): a forgotten
-#                                            password, signing a contract, a new starter's form, PDF links, calendars.
-#   GATEWAY_LIMIT_OTHER_PER_10S       [300]  everything else from one address in any 10 seconds. An office of staff
-#                                            behind one address shares it.
+#   GATEWAY_LIMIT_SIGN_IN_PER_20S  [20]   requests from one address in any 20 seconds to the sign-in routes: authentik's
+#                                         flow API and its OAuth endpoints. One person's sign-in takes 6 to 10.
+#   GATEWAY_LIMIT_PUBLIC_PER_20S   [10]   ... to the application's public pages (/api/public/*): a forgotten password,
+#                                         signing a contract, a new starter's form, PDF links, calendars.
+#   GATEWAY_LIMIT_OTHER_PER_5S     [150]  everything else from one address in any 5 seconds (one page load: 20 to 40).
 (per_address_limits_on) {
+	# {client_ip} is in canonical form (RFC 5952: lower case, the longest run of two or more zero groups written ::),
+	# so an IPv6 address's first four groups are either all written out (the first line) or partly stood for by ::
+	# (the others, by how many groups come before and after it). An IPv4 address is its own key.
+	map {client_ip} {wf_rate_key} {
+		~^([0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}): ${1}::/64
+		~^::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,3})?$ 0:0:0:0::/64
+		~^::([0-9a-f]{1,4}):[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}$ 0:0:0:${1}::/64
+		~^::([0-9a-f]{1,4}):([0-9a-f]{1,4}):[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}$ 0:0:${1}:${2}::/64
+		~^([0-9a-f]{1,4})::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,3})?$ ${1}:0:0:0::/64
+		~^([0-9a-f]{1,4})::([0-9a-f]{1,4}):[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}$ ${1}:0:0:${2}::/64
+		~^([0-9a-f]{1,4}:[0-9a-f]{1,4})::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,3})?$ ${1}:0:0::/64
+		~^([0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4})::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,3})?$ ${1}:0::/64
+		default {client_ip}
+	}
 	rate_limit {
 		zone wf_sign_in {
 			match {
 				path /api/v3/flows/executor/* /application/o/* /oauth2/* /login/*
-				not client_ip private_ranges
+				not client_ip private_ranges {$GATEWAY_LIMIT_EXEMPT:192.0.2.255/32}
 			}
-			key {client_ip}
-			events {$GATEWAY_LIMIT_SIGN_IN_PER_MINUTE:60}
-			window 1m
+			key {wf_rate_key}
+			events {$GATEWAY_LIMIT_SIGN_IN_PER_20S:20}
+			window 20s
 		}
 		zone wf_public {
 			match {
 				path /api/public/*
-				not client_ip private_ranges
+				not client_ip private_ranges {$GATEWAY_LIMIT_EXEMPT:192.0.2.255/32}
 			}
-			key {client_ip}
-			events {$GATEWAY_LIMIT_PUBLIC_PER_MINUTE:30}
-			window 1m
+			key {wf_rate_key}
+			events {$GATEWAY_LIMIT_PUBLIC_PER_20S:10}
+			window 20s
 		}
 		zone wf_other {
 			match {
 				not path /api/v3/flows/executor/* /application/o/* /oauth2/* /login/* /api/public/*
-				not client_ip private_ranges
+				not client_ip private_ranges {$GATEWAY_LIMIT_EXEMPT:192.0.2.255/32}
 			}
-			key {client_ip}
-			events {$GATEWAY_LIMIT_OTHER_PER_10S:300}
-			window 10s
+			key {wf_rate_key}
+			events {$GATEWAY_LIMIT_OTHER_PER_5S:150}
+			window 5s
 		}
+		sweep_interval 10s
 	}
 }
 (per_address_limits_off) {
 }
 
+# Workforce issue 519: the gateway's own refusals in a line of words, not a blank page. Imported by every site;
+# rate_limit's Retry-After stays on the 429. A site's own `header` block doesn't reach an error's answer (it removes
+# Server, so Caddy applies it as the answer is written, by the site's routes only): these carry their own.
+(gateway_refusals) {
+	handle_errors 429 {
+		header {
+			X-Content-Type-Options "nosniff"
+			X-Frame-Options "DENY"
+			Referrer-Policy "no-referrer"
+			-Server
+		}
+		respond "Too many requests from your connection just now. Please wait a minute, then try again." 429
+	}
+	handle_errors 413 {
+		header {
+			X-Content-Type-Options "nosniff"
+			X-Frame-Options "DENY"
+			Referrer-Policy "no-referrer"
+			-Server
+		}
+		respond "That is too large to send. Please try a smaller file." 413
+	}
+}
+
 :80 {
 	import client_forwarded
 	import per_address_limits_{$GATEWAY_PER_ADDRESS_LIMITS:off}
-	# Workforce issue 519: request size limits (larger ones get 413). The application's largest is a 12 MB upload
-	# (spring.servlet.multipart.max-request-size); its public pages take only small forms, never a file.
+	import gateway_refusals
+	# Workforce issue 519: request size limits (larger ones get 413), in binary units as Spring counts them. The
+	# application's largest is a 12 MB upload (spring.servlet.multipart.max-request-size: 12 MiB); its public pages take
+	# only small forms, never a file.
 	request_body {
-		max_size 13MB
+		max_size 13MiB
 	}
 	request_body /api/public/* {
-		max_size 256KB
+		max_size 256KiB
 	}
 	reverse_proxy api:8080 {
 		import client_address

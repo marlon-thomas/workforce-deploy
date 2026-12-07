@@ -503,9 +503,10 @@ INV
   WFV_gateway_trusted_proxies="${GATEWAY_TRUSTED_PROXIES:-}" \
   WFV_gateway_rate_limits="${GATEWAY_RATE_LIMITS:-auto}" \
   WFV_gateway_per_address_limits="${GATEWAY_PER_ADDRESS_LIMITS:-off}" \
-  WFV_gateway_limit_sign_in_per_minute="${GATEWAY_LIMIT_SIGN_IN_PER_MINUTE:-}" \
-  WFV_gateway_limit_public_per_minute="${GATEWAY_LIMIT_PUBLIC_PER_MINUTE:-}" \
-  WFV_gateway_limit_other_per_10s="${GATEWAY_LIMIT_OTHER_PER_10S:-}" \
+  WFV_gateway_limit_exempt="${GATEWAY_LIMIT_EXEMPT:-}" \
+  WFV_gateway_limit_sign_in_per_20s="${GATEWAY_LIMIT_SIGN_IN_PER_20S:-}" \
+  WFV_gateway_limit_public_per_20s="${GATEWAY_LIMIT_PUBLIC_PER_20S:-}" \
+  WFV_gateway_limit_other_per_5s="${GATEWAY_LIMIT_OTHER_PER_5S:-}" \
   WFV_client_addresses_confirmed="${CLIENT_ADDRESSES_CONFIRMED:-}" \
   WFV_sign_in_workplace_source_limit="${SIGN_IN_WORKPLACE_SOURCE_LIMIT:-}" \
   WFV_sign_in_workplace_network_limit="${SIGN_IN_WORKPLACE_NETWORK_LIMIT:-}" \

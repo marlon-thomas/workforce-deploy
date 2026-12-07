@@ -456,8 +456,9 @@ from a /48 to a /63 makes its /48 a **workplace network** (the higher network li
 connection; anything wider confirms the check only and raises no limit (a provider's whole range would otherwise give
 everyone in it the higher limit). This list is the only thing that makes a workplace connection or network: staff
 signing in somewhere never does. `update.sh` says how many entries set the limits, and the "sign-in limits" row
-lists them. It never lets anyone in or skips a limit. Change these settings in `.env`, then `./bin/update.sh <running
-version>`, which refuses a value out of range. The TEST appliance confirms its tailnet (`100.64.0.0/10`,
+lists them. It never lets anyone in. The gateway's per-address flood limits (below) don't count workplace connections
+at all, so a whole office behind one address isn't throttled as one visitor. Change these settings in `.env`, then
+`./bin/update.sh <running version>`, which refuses a value out of range. The TEST appliance confirms its tailnet (`100.64.0.0/10`,
 `environments/test.env`) for the check only, so testers signing in as several people from one device don't turn the
 row red, while each device keeps the ordinary limits; on an existing TEST box, `./bin/update.sh` adds it.
 
@@ -495,60 +496,87 @@ sudo -u workforce_app_sa XDG_RUNTIME_DIR=/run/user/$(id -u workforce_app_sa) sys
 
 ### Flood limits at the gateway
 
-Workforce issue 519. The gateway keeps one visitor, or a few hundred deliberately slow connections, from tying up the
-server. Two kinds of limit:
+Workforce issue 519. The gateway limits how long a connection may hold it, how large a request may be and, behind a
+switch, how many requests one address may send. Two kinds of limit:
 
-**Always on** (every Caddyfile, every site, whatever the switch below):
+**Always on** (every Caddyfile, every site, port 80 too, whatever the switch below):
 
 | Limit | Value | Over it |
 | --- | --- | --- |
 | Time to send a request's headers | 10 seconds | connection closed |
-| Time to send the whole request, body included | 30 seconds (a 10 MB upload needs about 3 Mbit/s) | connection closed |
-| Time to answer, from the end of the headers | 2 minutes | connection closed |
+| Time to send the whole request, body included | 10 minutes (webmail's 25 MB attachment on a 0.35 Mbit/s link, the application's 12 MB on 0.17 Mbit/s) | connection closed |
+| Time to answer, from the end of the headers (an upload's own time counts too) | 20 minutes: above the application's longest request, an assistant answer (up to 8 model calls of up to 2 minutes each, 16 minutes) | connection closed |
 | A kept-alive connection with nothing to do | 2 minutes | closed |
 | A request's headers, cookies included | 32 KB | 431 |
-| Requests to the application | 13 MB (its largest upload is 12 MB) | 413 |
-| The application's public pages (`/api/public/*`) and the sign-in routes | 256 KB (small forms only, never a file) | 413 |
-| Other requests to the sign-in server | 13 MB | 413 |
-| Webmail | 25 MB (an attachment) | 413 |
+| Requests to the application | 13 MiB (its largest upload is 12 MiB) | 413, with a line of words |
+| The application's public pages (`/api/public/*`) and the sign-in routes | 256 KiB (small forms only, never a file) | 413, with a line of words |
+| Other requests to the sign-in server | 13 MiB | 413, with a line of words |
+| Webmail | 26 MiB (above PHP's own 25 MiB, so webmail itself says when an attachment is too large) | 413, with a line of words |
+
+Port 80 only sends everyone to HTTPS (each gateway file's own `http://` site, so it takes the limits above; Let's
+Encrypt's HTTP-01 challenge is still answered there first).
+
+**What these don't stop.** They bound the gateway's own connections, not the application's worker threads. A slow or
+withheld upload holds one of the application's 200 worker threads for as long as the body may take (10 minutes): a
+few requests a second from one address, sending headers and then nothing, can still tie them all up, and the
+per-address limits below count requests, not requests in progress, so they don't prevent it. A shorter body limit
+would cut off real uploads on slow links; holding bodies back at the gateway until they have arrived would let a few
+hundred such connections exhaust the gateway's memory instead. Only the application can stop a waiting upload from
+costing a worker thread: that is the application's part of the work (Workforce issue 579), not something to tune
+here. Nor do these limit the number of connections the gateway accepts (Workforce issue 580).
 
 **Per address, behind a switch** (the `caddy-ratelimit` plugin of Workforce's own gateway image). Each address is
-counted across the whole server; over a limit the answer is `429 Too Many Requests` with `Retry-After` (seconds):
+counted across the whole server; over a limit the answer is `429 Too Many Requests` with `Retry-After` (seconds) and a
+line of words:
 
 | Requests from one address | Default | `.env` setting (range) |
 | --- | --- | --- |
-| to the sign-in routes (`/api/v3/flows/executor/*`, `/application/o/*`, `/oauth2/*`, `/login/*`) in any minute; one sign-in takes 6 to 10 | 60 | `GATEWAY_LIMIT_SIGN_IN_PER_MINUTE` (20 to 1000) |
-| to the application's public pages (`/api/public/*`: forgotten password, signing a contract, a new starter's form, PDF links, calendar feeds) in any minute | 30 | `GATEWAY_LIMIT_PUBLIC_PER_MINUTE` (10 to 1000) |
-| everything else, in any 10 seconds | 300 | `GATEWAY_LIMIT_OTHER_PER_10S` (50 to 2000) |
+| to the sign-in routes (`/api/v3/flows/executor/*`, `/application/o/*`, `/oauth2/*`, `/login/*`) in any 20 seconds; one sign-in takes 6 to 10 | 20 | `GATEWAY_LIMIT_SIGN_IN_PER_20S` (10 to 200) |
+| to the application's public pages (`/api/public/*`: forgotten password, signing a contract, a new starter's form, PDF links, calendar feeds) in any 20 seconds | 10 | `GATEWAY_LIMIT_PUBLIC_PER_20S` (5 to 200) |
+| everything else, in any 5 seconds (one page load takes 20 to 40) | 150 | `GATEWAY_LIMIT_OTHER_PER_5S` (50 to 500) |
 
 - The address is the one the gateway decided (above): a forged `X-Forwarded-For` can't choose the bucket it is
   counted in, and behind a proxy named in `GATEWAY_TRUSTED_PROXIES` each visitor is counted, not the proxy.
-- Private addresses (`10/8`, `172.16/12`, `192.168/16`, loopback, `fd00::/8`) are never counted: this server's own
+- An IPv6 address counts as its /64, as the sign-in server counts it: one host can take any address in its /64, and
+  counting each would let it step around every limit.
+- Never counted: private addresses (`10/8`, `172.16/12`, `192.168/16`, loopback, `fd00::/8`). This server's own
   containers reach the sign-in server through the gateway (the application and webmail turning sign-ins into tokens,
   the health check), and would otherwise share one count. Staff on a private office network aren't counted either:
-  the limits are for the internet. An IPv6 address is counted on its own (not by its /64).
-- An office of many staff behind one internet address shares one count: raise the settings in `.env`, then
-  `./bin/update.sh <running version>`, which refuses a value out of range.
+  the limits are for the internet.
+- Never counted either: your offices, the **workplace connections** of `CLIENT_ADDRESSES_CONFIRMED` (above: an IPv4
+  address or range of a /24 or narrower, an IPv6 address or /64). `./bin/gateway-limits.sh` writes them into `.env`
+  as `GATEWAY_LIMIT_EXEMPT` (nothing else writes it) and gives them to the gateway. Wider entries, such as the TEST
+  appliance's tailnet, don't: there each device is counted on its own.
+- Any other address several people share (a small office you haven't confirmed, a café) shares one count: confirm
+  your offices, or raise the settings in `.env`, then `./bin/update.sh <running version>`, which refuses a value out of
+  range.
+- **Memory.** For each address it has seen, the plugin keeps room for every request its limits allow until the
+  address has been quiet for the limit's window plus 10 seconds: about 5 KB for an address seen in all three at the
+  defaults, 22 KB at the highest settings, forgotten within 30 seconds. The windows are short so that this stays small:
+  to fill the gateway's 256 MB a flood would need about 40,000 different addresses (IPv6: /64s) within half a minute
+  at the defaults, about 9,000 at the highest settings. Hence the upper bounds; they aren't to be lifted without
+  raising the gateway's memory with them (`compose.yaml`).
 
 **The switch.** On a server where every visitor reaches the gateway as one internal address (rootless Docker's default
 port driver, a load balancer nobody named), per-address limits would throttle everyone together. So
 `./bin/gateway-limits.sh` switches them on only while the health check's **client addresses** row (above) is OK and the
 gateway image has the plugin, and off otherwise. It writes the result into `.env` as `GATEWAY_PER_ADDRESS_LIMITS`
-(`on` or `off`; nothing else writes it) and, when that changes, recreates the gateway with it (a second or two without
-the gateway); if the gateway doesn't come back with them on, they go off again. `install.sh` and `update.sh` run it
-after their address check, and so does a deploy that changes no version. A first install has no sign-ins yet, so the
-limits stay off until the next `./bin/update.sh` (or `./bin/gateway-limits.sh`) after people have signed in.
+(`on` or `off`; nothing else writes it) and, when that changes (or, while on, the offices do), recreates the gateway
+with it (a second or two without the gateway); if the gateway doesn't come back with them on, they go off again.
+`install.sh` and `update.sh` run it after their address check, and so does a deploy that changes no version. A first
+install has no sign-ins yet, so the limits stay off until the next `./bin/update.sh` (or `./bin/gateway-limits.sh`)
+after people have signed in.
 
 - `./bin/gateway-limits.sh --show` says what it would do and changes nothing.
 - `GATEWAY_RATE_LIMITS=off` in `.env` keeps the per-address limits off whatever the check says (`auto`, the default,
   lets the check decide); then `./bin/gateway-limits.sh`.
-- `./bin/doctor.sh`, row **gateway limits**: OK when they are on (with the numbers); WARN when they are off though
-  the check is OK, or switched off in `.env`; SKIP while the client addresses row isn't OK yet, or while the gateway
-  image has no rate-limit plugin (the gateway pin before its first build with it); FAIL when they are on
-  while that row isn't OK (they may be throttling everyone: `./bin/gateway-limits.sh` switches them off), or when a
-  setting is out of range.
+- `./bin/doctor.sh`, row **gateway limits**: OK when they are on (with the numbers, and how many office addresses
+  aren't counted); WARN when they are off though the check is OK, or switched off in `.env`; SKIP while the client
+  addresses row isn't OK yet, or while the gateway image has no rate-limit plugin (the gateway pin before its first
+  build with it); FAIL when they are on while that row isn't OK (they may be throttling everyone:
+  `./bin/gateway-limits.sh` switches them off), or when a setting is out of range.
 - The appliance controller doesn't switch them yet: under it they stay off, and the row says so.
-- Later (ADR-0047, proposed): live screen updates over Server-Sent Events will need the 2-minute answer limit lifted
+- Later (ADR-0047, proposed): live screen updates over Server-Sent Events will need the 20-minute answer limit lifted
   on their one route.
 
 ## 7b. Server alerts (health watch)

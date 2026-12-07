@@ -222,11 +222,15 @@ services:
       # into .env by bin/gateway-limits.sh alone, on only while the health check's "client addresses" row is OK; the
       # time and size limits in every Caddyfile don't depend on it. Unset or empty = off.
       GATEWAY_PER_ADDRESS_LIMITS: ${GATEWAY_PER_ADDRESS_LIMITS:-off}
-      # The limits, from each address: sign-in requests in any minute, the application's public pages in any minute,
-      # everything else in any 10 seconds (bin/lib/gateway-limits.sh checks them; the Caddyfiles' defaults are these).
-      GATEWAY_LIMIT_SIGN_IN_PER_MINUTE: ${GATEWAY_LIMIT_SIGN_IN_PER_MINUTE:-60}
-      GATEWAY_LIMIT_PUBLIC_PER_MINUTE: ${GATEWAY_LIMIT_PUBLIC_PER_MINUTE:-30}
-      GATEWAY_LIMIT_OTHER_PER_10S: ${GATEWAY_LIMIT_OTHER_PER_10S:-300}
+      # The operator's own offices, never counted: the narrow entries of CLIENT_ADDRESSES_CONFIRMED, written into .env
+      # by bin/gateway-limits.sh alone. Unset = none (192.0.2.255/32 is TEST-NET-1, never a real client).
+      GATEWAY_LIMIT_EXEMPT: ${GATEWAY_LIMIT_EXEMPT:-192.0.2.255/32}
+      # The limits, from each address: sign-in requests in any 20 seconds, the application's public pages in any 20
+      # seconds, everything else in any 5 seconds (bin/lib/gateway-limits.sh checks them; the Caddyfiles' defaults are
+      # these).
+      GATEWAY_LIMIT_SIGN_IN_PER_20S: ${GATEWAY_LIMIT_SIGN_IN_PER_20S:-20}
+      GATEWAY_LIMIT_PUBLIC_PER_20S: ${GATEWAY_LIMIT_PUBLIC_PER_20S:-10}
+      GATEWAY_LIMIT_OTHER_PER_5S: ${GATEWAY_LIMIT_OTHER_PER_5S:-150}
       # Only consumed by Caddyfile.duckdns (TLS_MODE=dns01); empty is harmless for the others.
       DUCKDNS_API_TOKEN: ${DUCKDNS_API_TOKEN:-}
       # The test inbox (TEST appliance only; gateway/Caddyfile.localca, bin/test-inbox.sh). Unused elsewhere.
