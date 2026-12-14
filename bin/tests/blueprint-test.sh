@@ -559,7 +559,9 @@ if "blueprint applied" not in names or "first administrator password out of the 
 i_apply = names.index("blueprint applied")
 i_scrub = names.index("first administrator password out of the applied blueprint")
 scrub = tasks[i_scrub]
-print("after-apply", i_scrub == i_apply + 1)
+# The next task, and the apply alone in its block: a step added in there would come before this one, and if it failed
+# the file would keep the password of an account that is live.
+print("after-apply", i_scrub == i_apply + 1 and re.findall(r"\n    - name: (.*)", tasks[i_apply].split("\n  rescue:")[0]) == ["workforce blueprint applied"])
 print("lineinfile", "ansible.builtin.lineinfile:" in scrub and "\n    state: absent\n" in scrub
       and "\n    path: /opt/workforce-deploy/blueprints/workforce-app.yaml\n" in scrub)
 print("no_log", "\n  no_log: true" in scrub)

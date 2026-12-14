@@ -79,12 +79,15 @@ TWO="workforce-brands: a1 (titled authentik, the default, without the recovery f
 WORK="$(mktemp -d)"; trap 'rm -rf "${WORK:?}"' EXIT
 printf 'fatal: [localhost]: FAILED! => {"changed": false, "msg": "%s%s"}\n\nPLAY RECAP ****\n' "$SAID" "there is more than one" > "$WORK/log"
 check "the reason is read from ansible's log" "$(identity_converge_reason "$WORK/log")" "${SAID}there is more than one"
+LEFT="The sign-in set-up (workforce-app.yaml) is not finished: "
+printf 'fatal: [localhost]: FAILED! => {"changed": false, "msg": "%s%s"}\n\nPLAY RECAP ****\n' "$LEFT" "it applied, but" > "$WORK/log"
+check "and so is the one for the check after it" "$(identity_converge_reason "$WORK/log")" "${LEFT}it applied, but"
 
 if ! python3 -c 'import jinja2, yaml' 2>/dev/null; then
   echo "brand repair self-test: ${PASS} passed, ${FAILN} failed; the role's part SKIPPED (no python3 jinja2 and yaml)"
   [ "$FAILN" -eq 0 ]; exit
 fi
-run_py "the role" "$ROOT/ansible/roles/authentik/tasks/main.yml" "$SAID" "$TWO" <<'PY'
+run_py "the role" "$ROOT/ansible/roles/authentik/tasks/main.yml" "$SAID" "$TWO" "$LEFT" <<'PY'
 import re
 import sys
 
@@ -92,7 +95,7 @@ import jinja2
 import jinja2.nativetypes
 import yaml
 
-role, said, two = sys.argv[1:4]
+role, said, two, left = sys.argv[1:5]
 failed = 0
 
 
@@ -102,8 +105,16 @@ def check(what, ok, got=""):
     failed += 0 if ok else 1
 
 
-block = next(t for t in yaml.safe_load(open(role, encoding="utf-8")) if t.get("name") == "blueprint applied")
-[make, after], [why] = block["block"], block["rescue"]
+tasks = yaml.safe_load(open(role, encoding="utf-8"))
+i = next(i for i, t in enumerate(tasks) if t.get("name") == "blueprint applied")
+# The password comes out of the file as soon as the blueprint has applied: before the look afterwards, which may fail.
+check("the apply alone, then the password out of the file, then the look afterwards",
+      [(t["name"], [s["name"] for s in t.get("block", [])]) for t in tasks[i:i + 3]] == [
+          ("blueprint applied", ["workforce blueprint applied"]),
+          ("first administrator password out of the applied blueprint", []),
+          ("one sign-in brand checked", ["one sign-in brand"])], [t.get("name") for t in tasks[i:i + 3]])
+[make], [why] = tasks[i]["block"], tasks[i]["rescue"]
+[after], [why_after] = tasks[i + 2]["block"], tasks[i + 2]["rescue"]
 REPAIR = "docker exec -i -w / workforce-deploy-authentik-server-1 python -%s < {{ role_path }}/files/brand-repair.py"
 APPLY = "docker exec -w / workforce-deploy-authentik-server-1 python /manage.py apply_blueprint /blueprints/workforce-app.yaml"
 check("each try merges duplicates first, and then applies whatever that said", make["ansible.builtin.shell"] == REPAIR % "" + " ; " + APPLY,
@@ -116,7 +127,7 @@ native = jinja2.nativetypes.NativeEnvironment(undefined=jinja2.StrictUndefined)
 native.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
 
 
-def rescue(**registered):
+def rescue(why, **registered):
     values = dict(registered)
     for k, v in why["vars"].items():
         values[k] = native.from_string(v).render(**values)
@@ -124,18 +135,24 @@ def rescue(**registered):
 
 
 noise = '{"event": "noise"}\nBlueprint invalid\n'
-for label, got in (("every try", rescue(ak_bp={"rc": 1, "stdout": two + "\n" + noise})),
-                   ("after it", rescue(ak_bp={"rc": 0, "stdout": "workforce-brands: one"}, ak_brands={"rc": 1, "stdout": two}))):
+for label, start, got in (("every try", said, rescue(why, ak_bp={"rc": 1, "stdout": two + "\n" + noise})),
+                          ("after it", left + "it applied, but ", rescue(why_after, ak_brands={"rc": 1, "stdout": two}))):
     check("duplicates that can't be merged (%s): each is named, and what to do" % label,
-          got.startswith(said + "there is more than one sign-in brand named authentik-default: a1 (titled authentik, the default,")
+          got.startswith(start + "there is more than one sign-in brand named authentik-default: a1 (titled authentik, the default,")
           and "; b2 (titled Workforce" in got and "(OperationalError). Run this again" in got and "under Brands" in got, got)
     check("%s: one line update.sh can pass on" % label, '"' not in got and "\\" not in got and "\n" not in got, got)
 for label, r in (("one brand", {"rc": 1, "stdout": "workforce-brands: one named authentik-default, nothing to merge\n" + noise}),
                  ("merged, yet refused", {"rc": 1, "stdout": two.replace(" couldn't be merged into one (OperationalError)", "").replace("brands: ", "brands: merged into one, from ")}),
                  ("no answer at all", {"rc": 126, "stdout": ""}), ("no result", {})):
-    got = rescue(ak_bp=r)
+    got = rescue(why, ak_bp=r)
     check("%s: no brand is blamed" % label, got.startswith(said + "authentik refused it") and "Brands" not in got
           and "docker compose ps authentik-server" in got, got)
+for label, r in (("the brands couldn't be read", {"rc": 1, "stdout": "workforce-brands: the brands couldn't be checked (OperationalError)"}),
+                 ("no answer at all", {"rc": 137, "stdout": ""}), ("no result", {})):
+    got = rescue(why_after, ak_brands=r)
+    check("after it, %s: said to have applied, no brand blamed" % label, got.startswith(left + "it applied, but its brands couldn't be checked")
+          and "Brands" not in got and "did not apply" not in got and "refused" not in got and "then run this again" in got
+          and '"' not in got and "\n" not in got, got)
 sys.exit(1 if failed else 0)
 PY
 echo "brand repair self-test: ${PASS} passed, ${FAILN} failed"

@@ -10,9 +10,10 @@
 # for real, as the service user: the one that writes .env (Workforce issues 150 and 431: what env.j2
 # doesn't write is kept, a further run changes nothing, no value is printed even with --diff), the
 # one that makes the app's sign-in service account (issue 482: a refusal is said in the script's own
-# words, and the account's token never appears, even with -vvv) and the one that applies the sign-in
-# set-up (issue 507: two sign-in brands that can't be merged are named), with docker as a fake. Needs
-# docker; the repository is mounted read-only.
+# words, and the account's token never appears, even with -vvv) and the ones that apply the sign-in
+# set-up (issue 507: two sign-in brands that can't be merged are named; issue 554: the first
+# administrator's password is out of the file once it has applied, whatever fails after that), with
+# docker as a fake. Needs docker; the repository is mounted read-only.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 IMAGE="ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852"
@@ -25,7 +26,8 @@ set -uo pipefail
 cd /tmp/t
 PASS=0; FAILN=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); else FAILN=$((FAILN+1)); printf 'FAIL: %s: expected [%s] got [%s]\n' "$1" "$3" "$2"; fi; }
-# play ROLE "TASK NAME" VARS-FILE [option]... — that one task of the role, with the role's own files and templates.
+# play ROLE "TASK NAME" VARS-FILE [option]... — that one task of the role, with the role's own files and templates;
+# "FIRST .. LAST": those two and every task between them, in the role's order.
 play() {
   local role="$1" task="$2" vars="$3"; shift 3
   rm -rf play; mkdir -p play/roles
@@ -34,10 +36,12 @@ play() {
 import sys
 import yaml
 src, name, out = sys.argv[1:4]
-tasks = [t for t in yaml.safe_load(open(src, encoding="utf-8")) if t.get("name") == name]
-if len(tasks) != 1:
+role = yaml.safe_load(open(src, encoding="utf-8"))
+at = [[i for i, t in enumerate(role) if t.get("name") == n] for n in name.split(" .. ")]
+if any(len(found) != 1 for found in at):
     sys.exit("no single task named " + name)
-for t in tasks[0].get("block", []):
+tasks = role[at[0][0]:at[-1][0] + 1]
+for t in (s for t in tasks for s in t.get("block", [])):
     if "retries" in t:
         t["retries"], t["delay"] = 1, 0   # the same task, without the minute of waiting
 yaml.safe_dump(tasks, open(out, "w", encoding="utf-8"))
@@ -86,6 +90,7 @@ TOKEN="FictitiousToken$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 mkdir -p fake; cat > fake/docker <<'SH'
 #!/usr/bin/env bash
 case "$*" in
+  *" python - after") cat > /dev/null; echo "$BRANDS"; exit "${AFTER_RC:-${BRANDS_RC:-0}}" ;;
   *" python -"*) cat > /dev/null; echo "$BRANDS"; exit "${BRANDS_RC:-0}" ;;
   *" apply_blueprint "*) echo "$APPLY"; exit 0 ;;
   *"ak shell"*) ;;
@@ -113,15 +118,29 @@ check "it works: no reason given" "$(identity_converge_reason out)" ""
 check "it works: the token appears nowhere" "$(grep -c "$TOKEN" out)" 0
 
 # --- the sign-in set-up, with two sign-in brands that can't be merged (Workforce issue 507; the same fake docker)
-BP_TASK="blueprint applied"; SAID="The sign-in set-up (workforce-app.yaml) did not apply: "
+BP_TASK="blueprint applied .. one sign-in brand checked"; SAID="The sign-in set-up (workforce-app.yaml) did not apply: "
+LEFT="The sign-in set-up (workforce-app.yaml) is not finished: it applied, but "
+# The file as the role rendered it for a first install: the administrator's password in it, for everyone to read.
+BP="$D/blueprints/workforce-app.yaml"; FIRST_PW="Fictitious-Admin-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+mkdir -p "$D/blueprints"
+render() { printf -- '  - attrs:\n      username: admin\n      password: %s\n    state: created\n' "$FIRST_PW" > "$BP"; chmod 644 "$BP"; }
+left_in_file() { grep -cF -- "$FIRST_PW" "$BP"; }
+render
 export BRANDS="workforce-brands: a1 (titled authentik, the default, without the recovery flow); b2 (titled Workforce, not the default, with the recovery flow) couldn't be merged into one (OperationalError)" BRANDS_RC=1
 APPLY="Blueprint invalid" play authentik "$BP_TASK" sa.json; check "two sign-in brands: the play fails" "$([ "$?" -ne 0 ] && echo failed)" failed
 check "two sign-in brands: both are named, with what to do" \
   "$(identity_converge_reason out | grep -c "^The sign-in set-up (workforce-app.yaml) did not apply: there is more than one .* a1 (titled authentik.*; b2 (titled Workforce.*Run this again in a few minutes.*under Brands$")" 1
-APPLY=applied play authentik "$BP_TASK" sa.json; check "the same after the apply: the play fails, and says so" "$([ "$?" -ne 0 ] && echo failed):$(identity_converge_reason out | grep -c 'b2 (titled Workforce')" failed:1
+check "two sign-in brands, not applied: the password stays for the next try" "$(left_in_file)" 1
+APPLY=applied play authentik "$BP_TASK" sa.json; check "the same after the apply: the play fails, and says that it did apply" \
+  "$([ "$?" -ne 0 ] && echo failed):$(identity_converge_reason out | grep -c "^${LEFT}there is more than one .*b2 (titled Workforce.*under Brands$")" failed:1
+check "the same after the apply: the first administrator's password is out of the file" "$(left_in_file):$(grep -c 'username: admin' "$BP")" 0:1
 export BRANDS="workforce-brands: one named authentik-default, nothing to merge" BRANDS_RC=0
 APPLY="Blueprint invalid" play authentik "$BP_TASK" sa.json; check "one brand, the blueprint refused: no brand is blamed" "$([ "$?" -ne 0 ] && echo failed):$(identity_converge_reason out | grep -c "^${SAID}authentik refused it")" failed:1
-APPLY=applied play authentik "$BP_TASK" sa.json; check "it applies: the play goes on, no reason given" "$?:$(identity_converge_reason out)" 0:
+render; AFTER_RC=137 APPLY=applied play authentik "$BP_TASK" sa.json; check "applied, then the sign-in server went away: the play fails, and says that it did apply" \
+  "$([ "$?" -ne 0 ] && echo failed):$(identity_converge_reason out | grep -c "^${LEFT}its brands couldn't be checked after that")" failed:1
+check "applied, then the sign-in server went away: the password is out of the file" "$(left_in_file)" 0
+render; APPLY=applied play authentik "$BP_TASK" sa.json; check "it applies: the play goes on, no reason given" "$?:$(identity_converge_reason out)" 0:
+check "it applies: the password is out of the file, and nowhere in the output" "$(left_in_file)/$(grep -cF -- "$FIRST_PW" out)" 0/0
 [ "$FAILN" -eq 0 ] || { echo "--- the last play's output"; grep -v "$TOKEN" out | tail -n 25; }
 echo "playbook tasks on Ubuntu's ansible: ${PASS} passed, ${FAILN} failed"
 [ "$FAILN" -eq 0 ]

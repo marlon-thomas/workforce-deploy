@@ -128,10 +128,12 @@
 # scheduling silently; an 'error' instance persists until force-reapplied).
 # Workforce issue 507: authentik's worker may apply its own default-brand.yaml at this very moment, and then there are two
 # brands named authentik-default, after which this blueprint can never apply. So brand-repair.py (its header has the
-# rules) merges such duplicates before each try, and once more after the last, when a second one may still come: there it
-# waits for authentik to have applied its own, 2 minutes at most. It changes nothing on a server with one such brand.
+# rules) merges such duplicates before each try; "one sign-in brand" below looks once more. It changes nothing on a
+# server with one such brand.
 # If this still fails, the rescue says what stands in the way; bin/update.sh shows the same
 # line (identity_converge_reason in bin/lib/common.sh).
+# Nothing else belongs in this block: the task after it takes the first administrator's password out of the file, and
+# must run as soon as the blueprint has applied, whatever fails later.
 - name: blueprint applied
   block:
     - name: workforce blueprint applied
@@ -148,22 +150,11 @@
       delay: 10
       environment:
         DOCKER_HOST: "unix:///run/user/{{ ak_su_uid.stdout }}/docker.sock"
-    - name: one sign-in brand
-      ansible.builtin.shell: >-
-        docker exec -i -w / workforce-deploy-authentik-server-1 python - after
-        < {{ role_path }}/files/brand-repair.py
-      register: ak_brands
-      until: (ak_brands.rc | default(1)) == 0
-      retries: 5
-      delay: 10
-      changed_when: "'merged into one' in (ak_brands.stdout | default(''))"
-      environment:
-        DOCKER_HOST: "unix:///run/user/{{ ak_su_uid.stdout }}/docker.sock"
   rescue:
     - name: why the sign-in set-up did not apply
       vars:
         ak_brands_said: >-
-          {{ ((ak_brands | default(ak_bp)).stdout | default('')).splitlines()
+          {{ (ak_bp.stdout | default('')).splitlines()
              | select('match', "workforce-brands: .* couldn't be merged into one ") | list }}
         ak_bp_no_reason: >-
           authentik refused it, or was still starting, after every try. Check that the sign-in server runs
@@ -189,6 +180,39 @@
     group: "{{ service_user }}"
     mode: "0644"
   no_log: true   # the line it removes is the password
+
+# The second brand can also come while ours is applied, so brand-repair.py looks once more: it waits for authentik to
+# have applied its own default-brand.yaml, 2 minutes at most (Workforce issue 507). The set-up has applied by now, and
+# the message says so: what is left is the check, or a second brand, which would stop the next update.
+- name: one sign-in brand checked
+  block:
+    - name: one sign-in brand
+      ansible.builtin.shell: >-
+        docker exec -i -w / workforce-deploy-authentik-server-1 python - after
+        < {{ role_path }}/files/brand-repair.py
+      register: ak_brands
+      until: (ak_brands.rc | default(1)) == 0
+      retries: 5
+      delay: 10
+      changed_when: "'merged into one' in (ak_brands.stdout | default(''))"
+      environment:
+        DOCKER_HOST: "unix:///run/user/{{ ak_su_uid.stdout }}/docker.sock"
+  rescue:
+    - name: why the sign-in set-up is not finished
+      vars:
+        ak_brands_said: >-
+          {{ (ak_brands.stdout | default('')).splitlines()
+             | select('match', "workforce-brands: .* couldn't be merged into one ") | list }}
+        ak_brands_no_reason: >-
+          it applied, but its brands couldn't be checked after that: the sign-in server was restarting, or its database
+          didn't answer. Check that both run (docker compose ps authentik-server authentik-postgres), then run this again
+      ansible.builtin.fail:
+        msg: >-
+          The sign-in set-up (workforce-app.yaml) is not finished:
+          {{ ('it applied, but there is more than one sign-in brand named authentik-default: ' ~ (ak_brands_said | last)[18:]
+              ~ '. Run this again in a few minutes; if it says the same, delete the ones that are not the default'
+              ~ ' in the admin pages of the sign-in server, under Brands')
+             if ak_brands_said else ak_brands_no_reason }}
 
 - name: webmail blueprint applied
   ansible.builtin.command: >-
