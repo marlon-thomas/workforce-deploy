@@ -178,6 +178,7 @@ entries:
       type: password
       required: true
       placeholder: At least 10 characters
+      sub_text: At least 10 characters, and hard to guess. Three or four words that have nothing to do with each other work well.
       order: 20
   - model: authentik_stages_prompt.prompt
     id: wf-prompt-password-repeat
@@ -190,6 +191,17 @@ entries:
       required: true
       placeholder: The same password
       order: 30
+  # Workforce issue 533: a password that is easy to guess is refused, not only a short one, on every page here where a
+  # person chooses one: the invitation's, a reset link's and the account menu's (the two prompt stages below). Only a new
+  # password is looked at, never one being used to sign in, so a password from before this rule works until its owner
+  # changes it. The installer's and reset-admin.sh's passwords don't come this way.
+  # workforce-password-policy holds the rule and decides: the length, and authentik's own strength check (check_zxcvbn). In
+  # 2026.8.5 that passes only a score ABOVE the threshold (2 is refused, 3 passes: authentik/policies/password/models.py),
+  # so 2 asks for the same 3 or 4 out of 4 as workforce-emergency-password and authentik's own change-password page; 3
+  # would ask for 4. It runs inside the sign-in server, with zxcvbn's own lists of common passwords, names and words. The
+  # haveibeenpwned check is the one that asks the internet: it stays off (a server may have none).
+  # The pages don't use it directly: workforce-password-hard-to-guess, next, asks it and says the answer.
+  # bin/tests/authentik-policies-e2e.sh tries both on the pinned image.
   - model: authentik_policies_password.passwordpolicy
     id: wf-password-policy
     identifiers: { name: workforce-password-policy }
@@ -200,7 +212,76 @@ entries:
       error_message: Use at least 10 characters.
       check_static_rules: true
       check_have_i_been_pwned: false
-      check_zxcvbn: false
+      check_zxcvbn: true
+      zxcvbn_score_threshold: 2
+  # The rule the pages use. It asks workforce-password-policy, refuses whatever that refuses, and adds what it leaves out:
+  #   - who is choosing. From an invitation nobody is signed in, so authentik's check knows nothing about the person, and
+  #     afterwards it knows their full name as one word only: a surname zxcvbn's lists don't have, with a year, passed as
+  #     hard to guess. Here the name typed on the page, the invitation's name and email address (what the application put
+  #     in it, kept in the flow plan in the session) and the account's own are known word by word, with the sign-in
+  #     page's title and "workforce";
+  #   - why. authentik says "Password is too weak." and up to four more sentences, each in a red box of its own, but
+  #     not zxcvbn's reason. This says one thing: what is wrong, and how to make it better.
+  - model: authentik_policies_expression.expressionpolicy
+    id: wf-password-hard-to-guess
+    identifiers: { name: workforce-password-hard-to-guess }
+    attrs:
+      name: workforce-password-hard-to-guess
+      expression: |
+        try:
+            import re
+            from authentik.policies.password.models import PasswordPolicy
+            from zxcvbn import zxcvbn
+            rule = PasswordPolicy.objects.get(name="workforce-password-policy")
+            answer = rule.passes(request)
+            typed = request.context.get("prompt_data") or {}
+            password = str(typed.get("password") or "")
+            if len(password) < rule.length_min:
+                ak_message(rule.error_message)
+                return False
+            plan = (getattr(request.http_request, "session", None) or {}).get("authentik/flows/plan")
+            invited = (getattr(plan, "context", None) or {}).get("prompt_data") or {}
+            brand = getattr(request.http_request, "brand", None)
+            own = ["workforce"]
+            for text in (typed.get("name"), invited.get("name"), invited.get("email"), getattr(request.user, "name", ""),
+                         getattr(request.user, "username", ""), getattr(request.user, "email", ""),
+                         getattr(brand, "branding_title", "")):
+                text = str(text or "")[:200]
+                if "@" in text:
+                    text = text.rpartition(".")[0]
+                words = [w for w in re.split(r"[\W_]+", text) if len(w) > 2]
+                own += words + [between.join(words) for between in ("", " ", ".", "-", "_") if len(words) > 1]
+            found = zxcvbn(password[:72], own)
+            if answer.passing and found["score"] > rule.zxcvbn_score_threshold:
+                return True
+            parts = [p for p in found["sequence"] if p["pattern"] != "bruteforce"]
+            main = max(parts, key=lambda p: len(p["token"]), default={})
+            kind = main.get("dictionary_name") or main.get("pattern")
+            if any(p.get("dictionary_name") == "user_inputs" for p in parts):
+                kind = "user_inputs"
+            name = ": it is built on a person's name, and a year or numbers after it don't help much"
+            word = ": it is built on one ordinary word, and numbers or symbols after it don't help much"
+            date = ": it is built on a date or a year"
+            why = {
+                "user_inputs": ": it is built on your name, your email address or the name of this service",
+                "passwords": ": many people use it, or one very like it",
+                "female_names": name, "male_names": name, "surnames": name,
+                "english_wikipedia": word, "us_tv_and_film": word,
+                "regex": date, "date": date,
+                "spatial": ": it follows keys that are next to each other",
+                "repeat": ": it repeats the same letters or words",
+                "sequence": ": it is built on a run such as abc or 1234",
+            }.get(kind, "")
+            ak_message("This password is too easy to guess" + why
+                       + ". Try three or four words that have nothing to do with you or with each other.")
+            return False
+        except Exception as wf_error:
+            try:
+                ak_logger.warning("workforce: an error in a sign-in policy, so it refuses", policy="workforce-password-hard-to-guess",
+                                  error=type(wf_error).__name__)
+            except Exception:
+                pass
+            return False
   - model: authentik_stages_prompt.promptstage
     id: wf-enrollment-prompt
     identifiers: { name: workforce-enrollment-prompt }
@@ -211,7 +292,7 @@ entries:
         - !KeyOf wf-prompt-password
         - !KeyOf wf-prompt-password-repeat
       validation_policies:
-        - !KeyOf wf-password-policy
+        - !KeyOf wf-password-hard-to-guess
   - model: authentik_stages_user_write.userwritestage
     id: wf-enrollment-write
     identifiers: { name: workforce-enrollment-write }
@@ -357,7 +438,7 @@ entries:
         - !KeyOf wf-prompt-password
         - !KeyOf wf-prompt-password-repeat
       validation_policies:
-        - !KeyOf wf-password-policy
+        - !KeyOf wf-password-hard-to-guess
         - !KeyOf wf-emergency-password
   - model: authentik_stages_user_write.userwritestage
     id: wf-password-write

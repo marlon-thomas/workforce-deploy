@@ -314,6 +314,28 @@ docker exec -i -w / workforce-deploy-authentik-server-1 ak shell -c "exec(open('
 
 It ends with "sign-in hardening converged", and says before that how many it found and started again, if any.
 
+### Passwords people choose
+
+Workforce issue 533. A new password needs **at least 10 characters** and must not be **easy to guess**. The sign-in
+server checks it wherever a person chooses one: the page an invitation opens, a "Forgot your password?" link, and Change
+password in Workforce's account menu.
+
+- **Refused:** common passwords (`Password123!`), a name or an ordinary word with a year or numbers (`Margaret1984`),
+  keys in a row, repeats, and the person's own name, email address or the service's name with a little added.
+- **Good:** three or four words that have nothing to do with each other, or what a password manager makes.
+- **The page says** what is wrong and how to make it better, in one message. A line under the box says beforehand what
+  works.
+- **Nothing to do after the update.** A password somebody already has goes on working, easy or not, until they change it.
+  To have someone choose a better one, send them a reset link from Workforce.
+- **No internet needed.** The check is the sign-in server's own (zxcvbn, with its lists of common passwords, names and
+  words). It asks no outside service, and no password leaves the server. It can't know that a password was stolen
+  somewhere else, unless it is a common one.
+
+`admin`'s password has a stricter rule when somebody chooses one (at least 16 characters, above). The ones the installer,
+`./bin/reset-admin.sh` and the controller's recovery make are 24 random characters. If every password is refused with
+no reason given, `docker compose logs authentik-server` has a line "an error in a sign-in policy" naming
+`workforce-password-hard-to-guess`.
+
 ### admin's way back in
 
 When `admin`'s password is lost, use "Forgot your password?" on the sign-in page: it emails a link to the recovery

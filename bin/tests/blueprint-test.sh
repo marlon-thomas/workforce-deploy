@@ -318,6 +318,41 @@ check("authentik's own change-password page refuses it", any("policybinding" in 
       and any("id: wf-default-password-change\n" in e and "slug: default-password-change }" in e and "state: created" in e
               for e in entries))
 
+# Workforce issue 533: a new password that is easy to guess is refused, not only a short one, wherever a person chooses
+# one here; nothing asks the internet, and a password in use is never looked at. What the rules answer is tried on the
+# pinned image (bin/tests/authentik-policies-e2e.sh) and on the live pages (bin/tests/authentik-lock-e2e.sh, 9b).
+rule = next((e for e in entries if "id: wf-password-policy\n" in e), "")
+rule_set = dict(re.findall(r"\n      (\w+): ([^\n]+)", rule))
+check("533: authentik's own strength check is on", rule_set.get("check_zxcvbn") == "true")
+check("533: its threshold is 2: authentik passes only a score above it, so 3 or 4 of 4", rule_set.get("zxcvbn_score_threshold") == "2")
+check("533: today's length rule stays: at least 10 characters, in the same words", rule_set.get("check_static_rules") == "true"
+      and rule_set.get("length_min") == "10" and rule_set.get("error_message") == "Use at least 10 characters.")
+check("533: haveibeenpwned stays off, in every password rule here (a server may have no internet)",
+      re.findall(r"check_have_i_been_pwned: (\w+)", text) == ["false"] and not re.search(r"https?://[^\s{]*pwned", text))
+why = next((e for e in entries if "id: wf-password-hard-to-guess\n" in e), "")
+check("533: the pages' rule asks that policy, and accepts only what it accepts, with the person known at the same score",
+      'rule = PasswordPolicy.objects.get(name="workforce-password-policy")\n            answer = rule.passes(request)\n' in why
+      and 'if answer.passing and found["score"] > rule.zxcvbn_score_threshold:\n                return True' in why
+      and why.count("return True") == 1)
+check("533: a short one gets the length rule's own words", "if len(password) < rule.length_min:\n"
+      "                ak_message(rule.error_message)\n                return False" in why)
+check("533: it knows the name typed on the page, the invitation's name and email, the account's name, sign-in name and "
+      "email, and the page's title",
+      all(x in why for x in ('typed.get("name")', 'invited.get("name")', 'invited.get("email")', 'request.user, "name"',
+                             'request.user, "username"', 'request.user, "email"', 'brand, "branding_title"')))
+said = re.findall(r'": ([^"]+)"', why)
+check("533: one thing said: what is wrong and how to make it better, never a score or the tool's name",
+      why.count("ak_message(") == 2 and len(said) >= 8 and "Try three or four words that have nothing to do with you or with each other." in why
+      and not any(re.search(r"score|zxcvbn|entropy|dictionary|/4|out of", x) for x in said))
+chosen_on = [e for e in entries if "promptstage" in e.split("\n")[0] and "- !KeyOf wf-prompt-password\n" in e]
+check("533: both pages where a person chooses a password (an invitation's; a reset link's and the account menu's) ask it first",
+      len(chosen_on) == 2 and all("validation_policies:\n        - !KeyOf wf-password-hard-to-guess" in e for e in chosen_on))
+check("533: and nothing else does: no sign-in looks at the password somebody already has",
+      [e for e in entries if re.search(r"!KeyOf wf-password-(policy|hard-to-guess)\b", e)] == chosen_on
+      and not any("policybinding" in e and re.search(r"workforce-password-(policy|hard-to-guess)", e) for e in entries))
+asked = next((e for e in entries if "id: wf-prompt-password\n" in e), "")
+check("533: the page says beforehand what works", "sub_text: At least %s characters, and hard to guess. Three or four words" % rule_set.get("length_min") in asked)
+
 # Workforce issue 474 review, findings 1 and 2: in authentik 2026.8.5 an ordinary error in an expression policy is
 # "fails" (failure_result covers PolicyException only) and a negated binding turns that into "passes". So: no binding
 # is negated, and every policy bound here (or checking a typed password) keeps its own code in one guard whose except
@@ -389,7 +424,7 @@ for e in entries:
                          '                                  error=type(wf_error).__name__)',
                          "            except Exception:", "                pass", "            return %s" % v])
     guarded += 1
-check("every guarded policy counted (27)", guarded == 27)
+check("every guarded policy counted (28)", guarded == 28)
 check("no guard logs an error's text (finding 7)", "str(wf_error)" not in text)
 
 # Final review of the controller bundle, findings 1 and 5: authentik 2026.8.5 runs each policy of a binding in the

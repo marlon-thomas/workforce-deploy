@@ -47,6 +47,9 @@
 #     application's token joining a group with it is seen by doctor.sh's program (review finding 5);
 #   - L8: the status interface broken, then deleted: the sign-in decisions don't change;
 #   - wrong codes have their own count, by account; the emergency administrator's password rule and its recovery;
+#   - Workforce issue 533: an easy password is refused where a person chooses one (an invitation's page, a reset link,
+#     the account menu), with words that say why, and a good one is taken; an easy one from before goes on working; the
+#     installer's and reset-admin.sh's passwords work;
 #   - Workforce issue 474: a sign-in held between its password step and the login, while the password is replaced
 #     (reset-admin.sh's program, the same password chosen again, the password disabled), is refused with authentik's
 #     words for a wrong password and nobody is signed in, the emergency administrator and staff (after their code)
@@ -99,7 +102,7 @@ die() { echo "authentik-lock-e2e: $*" >&2; docker logs --tail 40 "$P-server" 2>&
 j() { python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(eval(sys.argv[1], {"d": d, "json": json}))' "$1"; }
 
 # ---- the blueprint, as the identity converge renders it (Ansible's Jinja), with a throwaway admin password
-ADMIN_PW="e2e-$(openssl rand -hex 12)"
+ADMIN_PW="$(openssl rand -base64 18)"   # as install.sh makes it
 python3 - "$REPO/ansible/roles/authentik/templates" "$WORK/workforce-app.yaml" "$ADMIN_PW" <<'PY' || die "the blueprint didn't render (python3 with jinja2 is needed)"
 import sys, jinja2
 env = jinja2.Environment(loader=jinja2.FileSystemLoader(sys.argv[1]), undefined=jinja2.StrictUndefined, keep_trailing_newline=True)
@@ -587,12 +590,13 @@ check "and only that code is marked right (the flow plan keeps the try; the one 
 
 section 9
 # ---- 9. the emergency administrator: its password rule in the real flows; reset-admin.sh lifts its pause
+check "admin signs in with the installer's password (issue 533: no rule looks at it)" "$(fc k "$OUT" signin admin "$ADMIN_PW" | j 'd["result"]')" next
 LINK="$(fc d "$IN" api POST "/api/v3/core/users/$ADMIN_PK/recovery/" "$TOKEN" '{}' | j 'd["body"]["link"]')"
 FT="${LINK##*flow_token=}"
 fc a "$OUT" recovery "$FT" "Kestrel12!" passwordpassword "violet tractor ocean pebble lantern" > "$WORK/rec.json"
 check "reset link: the new-password page opens" "$(j 'd[0]["component"]' < "$WORK/rec.json")" ak-stage-prompt
 has "reset link: 10 characters refused for admin" "$(j 'd[1]["message"]' < "$WORK/rec.json")" "needs at least 16 characters"
-has "reset link: 16 easy ones refused" "$(j 'd[2]["message"]' < "$WORK/rec.json")" "too easy to guess"
+has "reset link: 16 easy ones refused" "$(j 'd[2]["message"]' < "$WORK/rec.json")" "That password is too easy to guess. Try four or five unrelated words."
 check "reset link: five unrelated words accepted" "$(j 'd[3]["result"]' < "$WORK/rec.json")" next
 NEW_ADMIN="violet tractor ocean pebble lantern"
 fc b "$OUT" change admin "$NEW_ADMIN" workforce-password-change "Kestrel12!" > "$WORK/chg.json"
@@ -759,6 +763,51 @@ $(uuid4)
 ")" OK
 check "495: a link is made" "$(link_admin)/$(reset_tokens)" "200 a link/1"
 
+
+section 9b
+# ---- 9b. Workforce issue 533: an easy password is refused wherever a person chooses one, not only a short one, with
+# words that say why; a good one is taken. From K, a connection of its own. Robin's password is from before the rule:
+# ten characters, and easy to guess.
+TOTP_ROBIN="$(openssl rand -hex 20)"; printf '%s' "$TOTP_ROBIN" > "$WORK/t/totp-robin.key"; chmod a+r "$WORK/t/totp-robin.key"
+akshell "
+from authentik.core.models import User
+from authentik.stages.authenticator_totp.models import TOTPDevice
+u, _ = User.objects.update_or_create(username='robin', defaults={'email': 'robin@example.org', 'type': 'internal',
+    'name': 'Robin Oyelaran', 'attributes': {'workforce': {'codes': 'robin@example.org'}}})
+u.set_password('Kestrel12!'); u.save()
+TOTPDevice.objects.update_or_create(user=u, name='app', defaults={'key': '$TOTP_ROBIN', 'confirmed': True, 'digits': 6, 'step': 30})
+print('robin ready')" >/dev/null
+words() { j "d[$1]['result'] + ': ' + d[$1]['message']" < "$WORK/$2.json"; }
+no_score() { grep -ciE 'score|zxcvbn' "$WORK/$1.json"; }
+has "533: an easy password from before the rule still signs in" "$(fc k "$OUT" signin robin 'Kestrel12!' | result)" "next:ak-stage-authenticator-validate"
+fc k "$OUT" change robin:totp-robin.key 'Kestrel12!' workforce-password-change 'Kx7!pq' 'Password123!' 'Oyelaran1987' 'violet tractor ocean pebble' > "$WORK/menu.json"
+check "533: robin is signed in and the account menu's page opens" "$(j 'd[0]["result"] + " " + d[1]["component"]' < "$WORK/menu.json")" "next ak-stage-prompt"
+check "533: account menu: too short, the length rule's words alone" "$(words 2 menu)" "error: Use at least 10 characters."
+EASY="error: This password is too easy to guess"; HOW="Try three or four words that have nothing to do with you or with each other."
+check "533: account menu: a common one refused, saying why and how to make it better, in one message" "$(words 3 menu)" "$EASY: many people use it, or one very like it. $HOW"
+check "533: account menu: the person's own surname with a year refused" "$(words 4 menu)" "$EASY: it is built on your name, your email address or the name of this service. $HOW"
+check "533: account menu: four unrelated words accepted" "$(j 'd[5]["result"]' < "$WORK/menu.json")/$(no_score menu)" next/0
+has "533: robin signs in with them" "$(fc k "$OUT" signin robin 'violet tractor ocean pebble' | result)" "next:ak-stage-authenticator-validate"
+ROBIN_PK="$(sql "select id from authentik_core_user where username = 'robin'")"
+LINK="$(fc d "$IN" api POST "/api/v3/core/users/$ROBIN_PK/recovery/" "$TOKEN" '{}' | j 'd["body"]["link"]')"
+fc k "$OUT" recovery "${LINK##*flow_token=}" 'Margaret1984' 'lantern gravel sofa thunder' > "$WORK/link.json"
+check "533: a reset link: a name with a year refused" "$(words 1 link)" "$EASY: it is built on a person's name, and a year or numbers after it don't help much. $HOW"
+check "533: a reset link: four unrelated words accepted" "$(j 'd[2]["result"]' < "$WORK/link.json")/$(no_score link)" next/0
+has "533: robin signs in with them" "$(fc k "$OUT" signin robin 'lantern gravel sofa thunder' | result)" "next:ak-stage-authenticator-validate"
+# An invitation made with the application's own token: the person's name, email and sign-in name, and the address for
+# codes where the sign-in reads it (attributes.workforce.codes: in this authentik only a dot separates, not "_").
+ENROL_FLOW="$(sql "select flow_uuid from authentik_flows_flow where slug = 'workforce-enrollment'")"
+INVITE="$(fc d "$IN" api POST /api/v3/stages/invitation/invitations/ "$TOKEN" "{\"name\": \"wf-e2e-533\", \"flow\": \"$ENROL_FLOW\", \"single_use\": true,
+  \"expires\": \"$(date -u -d '+1 day' +%FT%TZ)\", \"fixed_data\": {\"email\": \"t.adebowale@example.org\", \"username\": \"t.adebowale@example.org\", \"name\": \"Temitope Adebowale\",
+  \"attributes.workforce.codes\": \"t.adebowale@example.org\"}}" | j 'd["body"]["pk"]')"
+fc k "$OUT" enrol "$INVITE" Tope 'Kx7!pq' 'Password123!' 'Adebowale1987' 'teapot river candle moss' > "$WORK/invite.json"
+check "533: an invitation's page opens" "$(j 'd[0]["component"]' < "$WORK/invite.json")" ak-stage-prompt
+check "533: an invitation: too short, the length rule's words alone" "$(words 1 invite)" "error: Use at least 10 characters."
+check "533: an invitation: a common one refused" "$(words 2 invite)" "$EASY: many people use it, or one very like it. $HOW"
+check "533: an invitation: the invited person's surname with a year refused, whatever name they type" "$(words 3 invite)" "$EASY: it is built on your name, your email address or the name of this service. $HOW"
+check "533: an invitation: four unrelated words accepted, and the account made" "$(j 'd[4]["result"]' < "$WORK/invite.json")/$(no_score invite)/$(sql "select count(*) from authentik_core_user where username = 't.adebowale@example.org' and is_active")" next/0/1
+has "533: they sign in with them" "$(fc k "$OUT" signin t.adebowale@example.org 'teapot river candle moss' | result)" "next:ak-stage-authenticator-validate"
+check "533: nothing went wrong inside the rule" "$(docker logs "$P-server" 2>&1 | grep 'workforce-password-hard-to-guess' | grep -c 'an error in a sign-in policy')" 0
 
 section 10
 # ---- 10. L2 (the owner's decision 2): a username and its email counted apart, inside the source's cap of 10

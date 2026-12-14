@@ -544,7 +544,7 @@ check("474 policy: deleted meanwhile: refused", replaced_policy(Req(p)), True)
 # Ansible's Jinja would, and run as authentik runs an expression (the body of a function); first with an error raised
 # inside its guard, then with a request whose every attribute raises and a logger that raises too.
 REFUSING = {  # the answer that refuses, by where it is bound (deny stage or a step that must run: True; a gate: False)
-    "workforce-recovery-staff-only": False, "workforce-emergency-password": False,
+    "workforce-recovery-staff-only": False, "workforce-emergency-password": False, "workforce-password-hard-to-guess": False,
     "workforce-not-the-emergency-administrator": True, "default-authentication-flow-authenticator-validate-stage": True,
     "workforce-codes-not-ready": True, "workforce-password-throttled": True, "workforce-network-tightened": True,
     "workforce-password-paused": True, "workforce-password-may-try": False, "default-authentication-flow-password-stage": True,

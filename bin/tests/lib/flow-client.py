@@ -289,10 +289,23 @@ def main():
             out.append(outcome(s.post(executor("workforce-recovery", "flow_token=" + token), json={
                 "component": "ak-stage-prompt", "password": pw, "password_repeat": pw}, timeout=30)))
         print(json.dumps(out))
-    elif cmd == "change":                     # change <name> <password> <flow> <new password>…: signed in, a flow
-        name, pw, slug, pws = args[0], args[1], args[2], args[3:]
+    elif cmd == "enrol":                      # enrol <invitation> <name typed> <password>…: an invitation's page,
+        # passwords in turn (Workforce issue 533)
+        token, name, pws = args[0], args[1], args[2:]
+        s, slug = session(), "workforce-enrollment"
+        out = [outcome(s.get(executor(slug, "itoken=" + token), timeout=30))]
+        for pw in pws:
+            out.append(outcome(s.post(executor(slug, "itoken=" + token), json={
+                "component": "ak-stage-prompt", "name": name, "password": pw, "password_repeat": pw}, timeout=30)))
+        print(json.dumps(out))
+    elif cmd == "change":                     # change <name>[:<key file>] <password> <flow> <new password>…: signed in
+        # (with the key's next code when a key is given), a flow
+        (name, _, key), pw, slug, pws = args[0].partition(":"), args[1], args[2], args[3:]
         s, first = start(name)
         signed = password(s, pw)
+        if key and signed["component"] == "ak-stage-authenticator-validate":
+            signed = outcome(s.post(executor("default-authentication-flow"), json={
+                "component": "ak-stage-authenticator-validate", "code": totp(open("/t/" + key).read().strip())}, timeout=30))
         out = [dict(signed, step="sign-in")]
         out.append(dict(outcome(s.get(executor(slug), timeout=30)), step="open"))
         # Signed in, the API checks CSRF as for the browser: the flow's page sets the cookie, sent back as the header,
