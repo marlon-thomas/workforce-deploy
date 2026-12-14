@@ -13,9 +13,10 @@ at sign-in since issue 347; the page still handles it.)
 Issue 347: the sign-in server itself limits code emails (the blueprint's workforce-code-email-limit): one a minute, the
 first and 5 new ones in any 15 minutes, then 15 minutes' wait, per person, however they are asked for. It holds a
 refused one back and says why in its reply (the email method's challenge, "workforce": sent, reason, retry_at, now).
-This page only makes that easy to follow: the button waits a minute between codes and stops after 5, and the page
-reads the server's replies (also to authentik's own request when the code page opens) to say when the next code can
-be asked for. The page's own count is a convenience; the server's decides.
+This page only makes that easy to follow: the button waits a minute between codes, and the page reads the server's
+replies (also to authentik's own request when the code page opens) to say when the next code can be asked for. It keeps
+no limit of its own on them: the server counts any 15 minutes, which a count kept here can't know, and one that stopped
+after 5 took the button away for good from someone whose email is slow, while the server would have sent another.
 
 No personal data: the script reads nothing but the page's own state and sends nothing but the request authentik's page
 would send. Words are plain text (textContent), never HTML.
@@ -27,7 +28,7 @@ would send. Words are plain text (textContent), never HTML.
   "use strict";
   var FIRST_WAIT = 60;          // seconds after the code page appears: the server sends one code a minute
   var WAIT = 60;                // seconds between new codes (the server's limit)
-  var MOST = 5;                 // new codes (the server's limit in 15 minutes); then ask the manager to check the address
+  var SETUP_MOST = 5;           // times authentik's own set-up step sends its code again; the server doesn't limit those
   var CODE_LIFE = 10 * 60;      // seconds a code works for (the blueprint's token_expiry)
   var FORGET = 30 * 60;         // seconds after which a fresh visit starts the count again
 
@@ -241,10 +242,10 @@ would send. Words are plain text (textContent), never HTML.
       text = (h.sent && s.count > 0 ? "We’ve sent a new code. Use the newest one. " : "")
              + "We can’t send you any more codes for now. You can ask for another at " + clock(h.until)
              + ". If none has arrived, ask your manager to check your email address on your staff record.";
-    } else if (s.count >= MOST && !h) {
+    } else if (p.kind === "setup" && s.count >= SETUP_MOST) {
       hide(button, true);
       hide(link, true);
-      text = "We’ve sent you " + plural(MOST, "new code", "new codes") + ". If none has arrived, ask your manager to check your email address on your staff record.";
+      text = "We’ve sent you the code " + plural(SETUP_MOST, "more time", "more times") + ". If none has arrived, ask your manager to check your email address on your staff record.";
     } else {
       hide(button, false);
       hide(link, true);
@@ -261,8 +262,8 @@ would send. Words are plain text (textContent), never HTML.
       } else if (trouble) {
         text = trouble + (later ? " " + later : "");
       } else if (s.count > 0) {
-        text = (p.kind === "code" ? "We’ve sent a new code (" + s.count + " of " + MOST + "). Use the newest one."
-                                  : "We’ve sent the code again (" + s.count + " of " + MOST + ").")
+        text = (p.kind === "code" ? "We’ve sent a new code. Use the newest one."
+                                  : "We’ve sent the code again (" + s.count + " of " + SETUP_MOST + ").")
                + (later ? " " + later : "");
       } else {
         text = later;

@@ -626,13 +626,15 @@ check "authentik's MFA page offers no delete" "$(grep -c '^ak-user-settings-mfa 
 FLOW="$REPO/branding/authentik-templates/if/flow.html"
 check "the sign-in page extends authentik's own" "$(head -1 "$FLOW")" '{% extends "if/flow.html" %}'
 check "and adds only its script" "$(grep -c '{% block scripts %}' "$FLOW")" 1
-check "it limits new codes as the server does (issue 347)" "$(grep -c 'var MOST = 5;' "$FLOW")" 1
+# What the button does is tried in bin/tests/new-code-page-test.sh: the server's answers end it, never a count of the page's own.
+check "it keeps no limit of its own on them (issue 347; only on authentik's set-up step, which the server doesn't limit)" \
+  "$(grep -cE '\bMOST\b' "$FLOW")/$(grep -c 's.count >=' "$FLOW")/$(grep -c 'p.kind === "setup" && s.count >= SETUP_MOST' "$FLOW")" 0/1/1
 check "a minute between them, the first included" "$(grep -cE 'var (FIRST_WAIT|WAIT) = 60;' "$FLOW")" 2
 LIMIT_PY="$REPO/ansible/roles/authentik/templates/sign-in-code-email-limit.py"
 check "(the server's own values: a minute, the first and 5 new ones)" \
   "$(grep -cE '^WF_GAP = 60 |^WF_MOST = 6 |^WF_WINDOW = 15 \* 60 |^WF_COOLDOWN = 15 \* 60 ' "$LIMIT_PY")" 4
 check "it shows what the server decided" "$(grep -c 'c.challenge && c.challenge.workforce' "$FLOW")" 1
-check "and ends with asking the manager (after its own 5, or the server's wait)" "$(grep -c 'ask your manager to check your email address' "$FLOW")" 2
+check "and asks for the manager during the server's wait (and after the set-up step's 5)" "$(grep -c 'ask your manager to check your email address' "$FLOW")" 2
 check "what it hides is really gone (authentik's own button style would keep it on the page)" \
   "$(grep -cE '\.hidden = ' "$FLOW")/$(grep -c 'el.style.display = yes ? "none" : "";' "$FLOW")/$(grep -cE '^ +hide\((button|link), (true|false)\);' "$FLOW")" 1/1/9
 check "authentik's server reads it" "$(grep -c '\./branding/authentik-templates:/templates:ro' "$REPO/compose.yaml")" 2
