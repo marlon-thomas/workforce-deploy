@@ -60,7 +60,9 @@ if args[0] == "exec":
     cmd = args[-1]
     if cmd == "true": sys.exit(0)
     if cmd == "command -v tailscale": sys.exit(0 if get("tailscale") else 1)
-    if cmd == "command -v curl": sys.exit(0)
+    if cmd == "command -v curl": sys.exit(1 if get("no-curl") else 0)
+    if cmd == "getent hosts github.com": sys.exit(1 if int(get("starting") or 0) else 0)
+    if "apt-get install" in cmd: log("install curl"); put("no-curl", None); sys.exit(0)
     if "tailscale logout" in cmd:
         log("tailscale logout")
         if get("logout-fails"): print("no route to the control server"); sys.exit(1)
@@ -71,13 +73,18 @@ if args[0] == "exec":
         else: print("\n".join(l.replace("ENV_NAME=", "env_name=") for l in env.splitlines() if l.startswith("ENV_NAME=")))
         sys.exit(0)
     if cmd.startswith("test -f") and cmd.endswith("/.env"): sys.exit(0 if get("env") is not None else 1)
-    if "github.com" in cmd: print(get("internet") or "curl_exit=28"); sys.exit(0)
+    if "github.com" in cmd:
+        # `starting`: how many tries still find the network down, as just after a restore.
+        left = int(get("starting") or 0)
+        if left: put("starting", str(left - 1))
+        print("" if left or get("no-curl") else get("internet") or "curl_exit=28"); sys.exit(0)
     log("exec " + cmd); sys.exit(0)
 sys.exit("fake incus: unexpected " + " ".join(args))
 ''')
-# The devbox's own connection works in STEP 2's comparison; anything else that would leave this machine doesn't.
+# The devbox's own connection works in STEP 2's comparison, unless told otherwise; anything else that would leave this
+# machine doesn't.
 with open(os.path.join(FAKE, "curl"), "w") as f:
-    f.write("#!/bin/sh\necho 'HTTP/2 200'\n")
+    f.write("#!/bin/sh\n[ -e \"$FAKE_STATE/devbox-offline\" ] || echo 'HTTP/2 200'\n")
 for name in ("sudo", "systemctl"):
     with open(os.path.join(FAKE, name), "w") as f:
         f.write('#!/bin/sh\necho "%s $*" >> "$FAKE_CALLS"\nexit 1\n' % name)
@@ -116,7 +123,8 @@ dtt.guest_eth0_ip = lambda: "192.0.2.10"
 dtt.guest_host_key_fingerprint = lambda: "SHA256:fictitious"
 dtt.restore_terminal = lambda: None
 dtt.sh = lambda cmd, cwd=None, check=True: log("installer" if dtt.BOOTSTRAP in cmd else "ran " + " ".join(cmd))
-dtt.time.sleep = lambda s: None
+slept = []
+dtt.time.sleep = slept.append
 
 
 def guest(env="ENV_NAME=test\n", snapshots="blank\nclean", state="RUNNING", tailscale="yes", **more):
@@ -253,6 +261,28 @@ for opt in ("--snapshot", "--blank", "--fresh"):
     rc, out, calls = run(opt, typed=NAME)
     check("%s, both snapshots given one name: refused, nothing touched" % opt, rc == 2 and "the same name" in out and calls == [], (rc, calls))
 dtt.SNAPSHOT = was
+
+# --- STEP 2: a guest just restored answers `incus exec` before its network is up, which isn't "no internet"
+for argv, restored in ((["--fresh"], ["restore clean"]), (["--blank"], ["tailscale logout", "restore blank"])):
+    guest(starting="4")
+    slept.clear()
+    rc, out, calls = run(*argv, typed=NAME)
+    check("%s, the network up after a while: carries on" % argv[0], rc == 0 and calls[:len(restored)] == restored
+          and "step 3" in calls, (rc, calls, out[-300:]))
+    check("%s, the network up after a while: waited, and said so" % argv[0], slept == [dtt.NET_WAIT] * 4
+          and "may still be starting" in out, (slept, out[-300:]))
+    check("%s, the network up after a while: no word of the firewall" % argv[0], "ufw" not in out and
+          not any(c.startswith("network get") for c in calls), calls)
+guest(starting="2", no_curl="yes")
+rc, out, calls = run("--blank", typed=NAME)
+check("a blank guest without curl: installed once names resolve, and it carries on", rc == 0
+      and calls.count("install curl") == 1 and "step 3" in calls, (rc, calls, out[-300:]))
+check("the wait covers a slow start: 25 seconds or more", (dtt.NET_TRIES - 1) * dtt.NET_WAIT >= 25)
+guest(internet="", devbox_offline="yes")
+slept.clear()
+rc, out, calls = run("--skip-to", "2")
+check("the devbox has no internet either: says that at once", rc == 1 and "the devbox itself has no outbound internet" in out
+      and slept == [], (rc, slept, out[-300:]))
 
 # --- STEP 2: no way out to the internet (issue 613)
 guest(internet="", nat="false")

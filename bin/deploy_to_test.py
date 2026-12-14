@@ -593,6 +593,34 @@ def guest_internet_ok():
     return any(code in out for code in ("200", "301", "302")), out
 
 
+# A guest that has just started (after --fresh, --blank or a stop) answers `incus exec` before its network and
+# DNS are up, so the first try can fail with nothing wrong.
+NET_TRIES, NET_WAIT = 10, 3
+
+
+def guest_internet():
+    """(works, what the last try printed), given the time a guest needs to start. A devbox without internet of
+    its own stops it after the first try."""
+    for attempt in range(NET_TRIES):
+        # A blank guest may have no curl yet, which would look like no internet (and STEP 3 needs it too). Only once
+        # names resolve: before that apt could only fail.
+        if guest("command -v curl")[0] != 0 and guest("getent hosts github.com")[0] == 0:
+            note("installing curl in the guest…")
+            guest("export DEBIAN_FRONTEND=noninteractive; timeout 180 sh -c "
+                  "'apt-get update -qq && apt-get install -y -qq curl ca-certificates'")
+        good, out = guest_internet_ok()
+        if good:
+            return True, out
+        if attempt == 0:
+            host = sh_out(["curl", "-4", "-m", "8", "-sI", "https://github.com"])
+            if not (host.stdout or "").upper().lstrip().startswith("HTTP"):
+                fail("the devbox itself has no outbound internet — fix that first.")
+            note("the guest has no internet yet; it may still be starting, so trying again for up to two minutes…")
+        if attempt + 1 < NET_TRIES:
+            time.sleep(NET_WAIT)
+    return False, out
+
+
 def bridge_nat():
     """(bridge, its ipv4.nat) as Incus has them: the network the guest's eth0 is on, from the instance or its
     profile. None for either that can't be read."""
@@ -611,18 +639,10 @@ def bridge_nat():
 
 def step2():
     say("\n───────── STEP 2: verify guest internet ─────────")
-    # A blank guest may have no curl yet, which would look like no internet (and STEP 3 needs it too).
-    if guest("command -v curl")[0] != 0:
-        note("installing curl in the guest…")
-        guest("export DEBIAN_FRONTEND=noninteractive; timeout 180 sh -c "
-              "'apt-get update -qq && apt-get install -y -qq curl ca-certificates'")
-    good, out = guest_internet_ok()
+    good, out = guest_internet()
     if good:
         ok(f"guest has outbound internet ({out.strip().splitlines()[-1] if out.strip() else 'probe'})")
         return
-    host = sh_out(["curl", "-4", "-m", "8", "-sI", "https://github.com"])
-    if not (host.stdout or "").upper().lstrip().startswith("HTTP"):
-        fail("the devbox itself has no outbound internet — fix that first.")
     # The guest's way out is Incus's own NAT on its bridge (ipv4.nat=true). Read here and named below, never
     # changed: it is the devbox's network, not this deploy's (Workforce issue 613).
     bridge, nat = bridge_nat()
