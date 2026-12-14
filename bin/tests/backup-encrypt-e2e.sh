@@ -107,7 +107,7 @@ check "--verify-key: through stdin" "$RC" 0
 # restore.sh refuses the wrong key before it needs any database. The right key's whole restore is
 # bin/tests/backup-encrypt-test.sh, and the real one with real databases is bin/restore-drill.sh.
 RC=0; OUT="$(./bin/restore.sh --identity /root/other.txt "/tmp/fetched/$NAME.age" 2>&1 </dev/null)" || RC=$?
-check "restore: the wrong key" "$RC" 1
+check "restore: the wrong key" "$RC" 6
 contains "restore: the wrong key, in words" "$OUT" "This key doesn't open this backup"
 
 # What restore.sh runs: with real age, real gzip and busybox tar, the data comes out and the settings don't.

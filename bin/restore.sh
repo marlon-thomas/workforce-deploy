@@ -9,6 +9,8 @@
 #   ./bin/restore.sh --identity - <archive>.tar.gz.age     (the key on stdin; paste it when asked)
 #        an off-site copy: the private key is read from there, never from the command line, and
 #        is never written down or logged. The wrong key changes nothing.
+# Exit: 0 restored; 6 the key given doesn't open this copy, or can't be read (which says nothing about the copy);
+# 1 anything else. bin/restore-drill.sh tells the two apart by it.
 #   ./bin/restore.sh --yes --data-only <archive>           (restore-drill.sh only:
 #        data plane only — no app/sign-in containers are stopped or started)
 #   ./bin/restore.sh --yes --config-restored ...           (bin/recover.sh only: this server's .env
@@ -52,7 +54,7 @@ if is_age_file "$ARCHIVE"; then
     echo "Usage: ./bin/restore.sh --identity <key file> $ARCHIVE    (or --identity - to give the key on stdin)"
     exit 1
   fi
-  read_age_identity "$IDENTITY" || { echo "Nothing was changed."; exit 1; }
+  read_age_identity "$IDENTITY" || { echo "Nothing was changed."; exit 6; }
   set +e
   # Read to the end, past the config tar doesn't look at: age and gzip only vouch for what they've read,
   # and left unread they'd die of a closed pipe.
@@ -63,7 +65,7 @@ if is_age_file "$ARCHIVE"; then
   if grep -q 'no identity matched' "$AGE_ERR"; then
     echo "This key doesn't open this backup: it was encrypted for a different key. If the key has been"
     echo "rotated since, this backup needs the older one. Nothing was changed."
-    exit 1
+    exit 6
   fi
   # All the data came out, and it's what follows that's bad: that can be got past, by hand.
   if [ "${DECRYPT_RC[2]}" -eq 0 ] && [ -f "$TMP/database.dump" ] && { [ "${DECRYPT_RC[0]}" -ne 0 ] || [ "${DECRYPT_RC[1]}" -ne 0 ]; }; then

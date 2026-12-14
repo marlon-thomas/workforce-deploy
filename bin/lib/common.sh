@@ -699,5 +699,22 @@ age_decrypt() {
   fi
 }
 
+# age_pick_identity FILE — of the keys read (read_age_identity), the one that opens this encrypted copy, left alone in
+# AGE_IDENTITY. A key file can hold several, and stdin, the way to restore.sh, carries one. Only the copy's beginning is
+# read. Returns 6 if age says none of them is the key for it, and 1 if something else is wrong, as nobody should
+# conclude from a damaged file that the key is lost; AGE_IDENTITY is empty then.
+age_pick_identity() {
+  local all="$AGE_IDENTITY" key wrong_key=0 errors
+  errors="$(mktemp)" || return 1
+  while IFS= read -r key; do
+    AGE_IDENTITY="$key"
+    if [ "$(head -c 262144 "$1" | age_decrypt 2>"$errors" | head -c 2 | od -An -tx1 | tr -d ' \n')" = 1f8b ]; then rm -f "$errors"; return 0; fi
+    if grep -q 'no identity matched' "$errors"; then wrong_key=1; fi
+  done < <(printf '%s\n' "$all")
+  AGE_IDENTITY=""; rm -f "$errors"
+  if [ "$wrong_key" -eq 1 ]; then return 6; fi
+  return 1
+}
+
 # is_age_file FILE — is it age's format, whatever it's called?
 is_age_file() { [ "$(head -c 21 "$1" 2>/dev/null | tr -d '\000')" = "age-encryption.org/v1" ]; }

@@ -78,20 +78,8 @@ copy_stream() { age_decrypt < "$COPY" 2>/dev/null | gzip -dc 2>/dev/null; }
 # can then die of a closed pipe, and pipefail makes that "no GNU tar" now and then. The same below, for the listing.
 gnu_tar() { case "$(tar --version 2>/dev/null)" in *"GNU tar"*) return 0 ;; *) return 1 ;; esac; }
 
-# pick_identity — of the keys read, the one that opens this copy. A key file can hold several, and
-# stdin, the way to restore.sh, carries one. Returns 6 if age says none of them is the key for it, and 1
-# if something else is wrong, as nobody should conclude from a damaged file that the key is lost.
-pick_identity() {
-  local all="$AGE_IDENTITY" key wrong_key=0
-  while IFS= read -r key; do
-    AGE_IDENTITY="$key"
-    if [ "$(head -c 262144 "$COPY" | age_decrypt 2>"$ERRORS" | head -c 2 | od -An -tx1 | tr -d ' \n')" = 1f8b ]; then return 0; fi
-    if grep -q 'no identity matched' "$ERRORS"; then wrong_key=1; fi
-  done < <(printf '%s\n' "$all")
-  AGE_IDENTITY=""
-  if [ "$wrong_key" -eq 1 ]; then return 6; fi
-  return 1
-}
+# pick_identity — of the keys read, the one that opens this copy: 6 for the wrong key, 1 for anything else.
+pick_identity() { age_pick_identity "$COPY"; }
 
 WRONG_KEY_WORDS="This key doesn't open this copy: it needs a different key (an older one, if the key has been rotated
    since). Nothing was changed."

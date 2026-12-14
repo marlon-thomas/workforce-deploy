@@ -489,7 +489,7 @@ else
   restore --data-only --identity - "$WORK/copy.tar.gz.age" < "$WORK/answers"; check "restore: declined" "$?" 1
 
   : > "$FAKE_RESTORES"; : > "$FAKE_CALLS"
-  restore --yes --data-only --identity "$WORK/other-key.txt" "$WORK/copy.tar.gz.age"; check "restore: the wrong key" "$?" 1
+  restore --yes --data-only --identity "$WORK/other-key.txt" "$WORK/copy.tar.gz.age"; check "restore: the wrong key, told apart (issue 68)" "$?" 6
   contains "restore: the wrong key, in words" "$(cat "$WORK/out")" "This key doesn't open this backup"
   contains "restore: the wrong key changes nothing" "$(cat "$WORK/out")" "Nothing was changed"
   check "restore: the wrong key touches no data" "$(cat "$FAKE_RESTORES")" ""
@@ -497,8 +497,10 @@ else
 
   restore --yes --data-only "$WORK/copy.tar.gz.age"; check "restore: no key given" "$?" 1
   contains "restore: no key given, in words" "$(cat "$WORK/out")" "This backup is encrypted"
-  restore --yes --data-only --identity "$WORK/nokey.txt" "$WORK/copy.tar.gz.age"; check "restore: not a key" "$?" 1
+  restore --yes --data-only --identity "$WORK/nokey.txt" "$WORK/copy.tar.gz.age"; check "restore: not a key" "$?" 6
   contains "restore: not a key, in words" "$(cat "$WORK/out")" "no age private key"
+  restore --yes --data-only --identity "$WORK/no-such-key-file" "$WORK/copy.tar.gz.age"; check "restore: the key file can't be read" "$?" 6
+  contains "restore: the key file can't be read, in words" "$(cat "$WORK/out")" "Can't read the key file"
   check "restore: and nothing is touched" "$(cat "$FAKE_RESTORES")" ""
 
   # Cut short, and not encrypted at all

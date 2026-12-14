@@ -27,10 +27,12 @@
 #                  default 1.1.1.1). Unset: the bridge's DHCP.
 #
 # An encrypted off-site copy (<archive>.tar.gz.age) also needs BACKUP_IDENTITY_FILE, a file holding
-# its private key on this machine. The key goes to the drill container through stdin only, and the
-# archive is decrypted by the same restore.sh customers use.
+# its private key on this machine (or several, as before and after the key was changed: the one that opens
+# the copy is used). The key goes to the drill container through stdin only, and the archive is decrypted
+# by the same restore.sh customers use.
 #
-# Exit 0 = PASS. Scheduling (nightly, against the newest off-site archive) is
+# Exit 0 = PASS. Exit 6 = the key given doesn't open this copy, or can't be read: nothing was tested, and it
+# says nothing about the backup. Exit 1 = anything else, a backup that doesn't restore included. Scheduling (nightly, against the newest off-site archive) is
 # deliberately left to the operator — see RUNBOOK.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -41,18 +43,25 @@ ARCHIVE="${1:-}"
 ENCRYPTED=0
 case "$ARCHIVE" in *.age) ENCRYPTED=1 ;; esac
 if [ "$ENCRYPTED" -eq 1 ]; then
-  [ -n "${BACKUP_IDENTITY_FILE:-}" ] && [ -r "${BACKUP_IDENTITY_FILE/#\~/$HOME}" ] \
-    || { echo "This archive is encrypted: BACKUP_IDENTITY_FILE must name a readable file holding its private key."; exit 1; }
-  IDENTITY_FILE="${BACKUP_IDENTITY_FILE/#\~/$HOME}"
+  # shellcheck source=lib/common.sh
+  . ./bin/lib/common.sh
+  IDENTITY_FILE="${BACKUP_IDENTITY_FILE:-}"; IDENTITY_FILE="${IDENTITY_FILE/#\~/$HOME}"
+  # Read before anything is started, as restore.sh reads it.
+  [ -n "$IDENTITY_FILE" ] && read_age_identity "$IDENTITY_FILE" \
+    || { echo "This archive is encrypted: BACKUP_IDENTITY_FILE must name a readable file holding its private key. Nothing was tested."; exit 6; }
 fi
 [ -n "${GHCR_TOKEN_FILE:-}" ] && [ -r "${GHCR_TOKEN_FILE/#\~/$HOME}" ] \
   || { echo "GHCR_TOKEN_FILE must name a readable file holding a read:packages token."; exit 1; }
 read -r -a INCUS_COMMAND <<< "${DRILL_INCUS:-incus}"
 command -v "${INCUS_COMMAND[0]}" >/dev/null 2>&1 || { echo "incus is required on this machine."; exit 1; }
-incus() { "${INCUS_COMMAND[@]}" "$@"; }
+incus() { command "${INCUS_COMMAND[@]}" "$@"; }   # `command`: by default that is incus itself, not this function
 
 say()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 fail() { printf '\033[1;31mXX\033[0m %s\n' "$*"; exit 1; }
+wrong_key() {
+  printf '\033[1;31mXX\033[0m %s\n' "The key you gave doesn't open this copy, so nothing was tested. This says nothing about the backup. Try the key it was made for (an older one if the key has been changed since)."
+  exit 6
+}
 
 NAME="${DRILL_NAME:-workforce-drill-$(date +%Y%m%d-%H%M%S)}"
 IMAGE="${DRILL_IMAGE:-images:ubuntu/24.04}"
@@ -106,13 +115,28 @@ DRILL_FILE=backups/drill.tar.gz
 [ "$ENCRYPTED" -eq 0 ] || DRILL_FILE=backups/drill.tar.gz.age
 incus file push "$ARCHIVE" "$NAME$W/$DRILL_FILE" >/dev/null
 
+# The key, before the databases are started: the wrong one shows in seconds. Each key in the file is tried, in the drill
+# container, against the copy's beginning. Only age's own "not for this key" counts: anything else (a damaged copy)
+# is for restore.sh to find and say.
+if [ "$ENCRYPTED" -eq 1 ]; then
+  say "Checking that the key opens this copy…"
+  KEYS="$AGE_IDENTITY"; KEY_RC=6
+  while IFS= read -r AGE_IDENTITY; do
+    KEY_RC=0
+    printf '%s\n' "$AGE_IDENTITY" | in_c bash -c "cd $W && . ./bin/lib/common.sh && { age_here || use_docker_socket; } && read_age_identity - && age_pick_identity $DRILL_FILE" || KEY_RC=$?
+    [ "$KEY_RC" -eq 6 ] || break
+  done < <(printf '%s\n' "$KEYS")
+  [ "$KEY_RC" -ne 6 ] || wrong_key
+fi
+give_key() { printf '%s\n' "$AGE_IDENTITY"; }   # bash's own printf: on no command line
+
 # archive_stream — the archive as a gzip stream on this machine, for the counts below. An encrypted
 # one is decrypted in the drill container, so nothing is left here either way.
 archive_stream() {
   if [ "$ENCRYPTED" -eq 0 ]; then
     cat "$ARCHIVE"
   else
-    in_c bash -c "cd $W && . ./bin/lib/common.sh && use_docker_socket && read_age_identity - && age_decrypt < $DRILL_FILE" < "$IDENTITY_FILE"
+    give_key | in_c bash -c "cd $W && . ./bin/lib/common.sh && { age_here || use_docker_socket; } && read_age_identity - && age_decrypt < $DRILL_FILE"
   fi
 }
 
@@ -149,12 +173,14 @@ in_c sh -c "cd $W && docker compose up -d --wait postgres authentik-postgres obj
   || fail "Data plane did not become healthy in the drill container."
 
 say "Restoring with bin/restore.sh --data-only…"
+RESTORE_RC=0
 if [ "$ENCRYPTED" -eq 0 ]; then
-  in_c sh -c "cd $W && ./bin/restore.sh --yes --data-only $DRILL_FILE"
+  in_c sh -c "cd $W && ./bin/restore.sh --yes --data-only $DRILL_FILE" || RESTORE_RC=$?
 else
-  in_c sh -c "cd $W && ./bin/restore.sh --yes --data-only --identity - $DRILL_FILE" < "$IDENTITY_FILE"
-fi \
-  || fail "restore.sh FAILED on this archive — the backup is NOT restorable."
+  give_key | in_c sh -c "cd $W && ./bin/restore.sh --yes --data-only --identity - $DRILL_FILE" || RESTORE_RC=$?
+fi
+[ "$RESTORE_RC" -ne 6 ] || wrong_key
+[ "$RESTORE_RC" -eq 0 ] || fail "restore.sh FAILED on this archive — the backup is NOT restorable."
 
 say "Verifying what landed…"
 RESULT=0

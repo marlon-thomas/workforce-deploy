@@ -911,8 +911,11 @@ appliance. Copy an archive off the box (or from the off-site target), then:
     GHCR_TOKEN_FILE=~/.config/workforce-dev/ghcr-read.token \
       ./bin/restore-drill.sh backups/<archive>.tar.gz
 
-An encrypted off-site copy also needs its private key, in a file on the machine running the drill.
-It reaches the drill container through stdin only; delete that file afterwards:
+An encrypted off-site copy also needs its private key, in a file on the machine running the drill (a file with
+several keys is fine: the one that opens the copy is used). It reaches the drill container through stdin only;
+delete that file afterwards. If the key isn't the one the copy was made for, the drill says so as soon as the copy is there
+and ends with exit code 6: nothing was tested, and it says nothing about the backup. Only exit code 1 with "the backup is
+NOT restorable" is about the backup:
 
     GHCR_TOKEN_FILE=~/.config/workforce-dev/ghcr-read.token BACKUP_IDENTITY_FILE=<key file> \
       ./bin/restore-drill.sh <archive>.tar.gz.age
