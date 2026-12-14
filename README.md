@@ -280,23 +280,25 @@ what is masked.
 
 ## The app's name and logo
 
-The app's name and logo are the same for every organisation on a server, so only whoever runs the
-server sets them (Workforce issue 332), here, never in the app. Each organisation keeps its own name,
-colour scheme and phone icon in Setup.
+Each organisation sets its own app name and logo in the app: **Setup → Appearance** (Workforce issue
+628), beside its colour scheme and phone icon. What whoever runs the server sets here is what an
+organisation has until it sets its own, the name and the logo each by itself. Where one database holds
+several organisations, nobody can set them in the app and everyone has these.
 
-- `BRAND_PRODUCT_NAME` in `.env`: the app's name, at the top of every page, on sign-in, on PDFs and
-  under the icon on staff's phones. Default `Workforce`.
+- `BRAND_PRODUCT_NAME` in `.env`: the app's name, at the top of every page, on PDFs and under the icon
+  on staff's phones. Default `Workforce`. The sign-in page always says Workforce, whatever is set.
 - The logo: a PNG or JPG at `branding/logo.png` in this bundle (or another file in `branding/`, named
   by `BRAND_LOGO_FILE`), at most 2 MB and 4096 pixels a side. **SVG and WebP are refused.** git
   ignores it: it's this server's, not the repo's, and backups don't hold it, so keep your own copy.
   The app reads it once, at start, through its hardened picture reader and only ever serves or
   prints a PNG it draws from it.
 - After changing either: `docker compose up -d api worker`. A file the app refuses is named in
-  `docker compose logs api`, and Workforce's own mark is shown meanwhile.
+  `docker compose logs api`. Without a logo, the top of the page shows the organisation's initials.
 
-Before this, a registered manager or director could set them in the app. What that left
-(`branding.json`, `logo.*` in the `app_data` volume) is moved aside to
-`branding/retired-in-app-branding/` inside that volume at the first start, and never used again.
+Much older versions kept a name and logo set in the app as files in the `app_data` volume
+(`branding.json`, `logo.*`). Those old files are moved aside to `branding/retired-in-app-branding/`
+inside that volume at the first start and never used again. What an organisation sets today isn't a
+file there: it is kept in the database, so backups hold it.
 
 ## The AI assistant (ADR-0021)
 

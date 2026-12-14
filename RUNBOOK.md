@@ -33,9 +33,11 @@ Takes a fresh Ubuntu 24.04 VPS from zero to `https://workforce.<your-domain>` in
 > The **cloud** firewall is a separate layer only you can open — this is the step most
 > often missed; the doctor's "reachability" check names it if it's wrong.
 >
-> **8443 is never opened**, in either firewall. A port Docker publishes on every address is reachable from outside
-> even when ufw or firewalld block it (Docker's rules come first), so the appliance controller's page is published
-> on `127.0.0.1` only (`-p 127.0.0.1:8443:8443`) and reached through an SSH tunnel: §6b.
+> **8443 is never opened**, in either firewall. It is the appliance controller's page, published on `127.0.0.1` only
+> (`-p 127.0.0.1:8443:8443`) and reached through an SSH tunnel: §6b. The reason is how the controller's Docker runs,
+> as root, which `install.sh --system-docker` does too: a port it publishes on every address is reachable from outside
+> even when ufw or firewalld block it, because Docker's own rules come first. The usual install runs **rootless**
+> Docker, which adds no such rules, so this warning isn't about it: there ufw and firewalld do block a port.
 
 ## 2. Point DNS at the server
 
@@ -275,8 +277,8 @@ guess. authentik's own change-password page refuses `admin`. **On a server insta
 if `admin`'s password is shorter than 16 characters, or easy to guess, change it now (Workforce's account menu, or
 its recovery, below).
 
-All of this needs the sign-in server to see each person's own address (§7a). Workforce's Setup says "not ready"
-until the health check's "client addresses" row is OK.
+All of this needs the sign-in server to see each person's own address (§7a). "Sign-in limits" in Workforce's Setup
+isn't ready until the health check's "client addresses" row is OK.
 
 ### admin's way back in
 
@@ -462,8 +464,9 @@ at all, so a whole office behind one address isn't throttled as one visitor. Cha
 `environments/test.env`) for the check only, so testers signing in as several people from one device don't turn the
 row red, while each device keeps the ordinary limits; on an existing TEST box, `./bin/update.sh` adds it.
 
-**The check** (`./bin/doctor.sh`, row "client addresses"; Workforce's Setup shows it as "Sign-in limits see each
-person's own connection", and only OK is ready):
+**The check** (`./bin/doctor.sh`, row "client addresses"). Workforce's Setup shows it as **Sign-in limits**. Until
+someone has signed in, Setup says "Not yet" and there is nothing to do: the check runs by itself, and Setup has its
+answer within about 15 minutes of a sign-in. After that, only OK counts as ready. What it looks at:
 
 - **The probe.** After every install and update (and daily under the controller; on the host `doctor.sh` runs it
   when its record is a day old), a request with forged headers goes to the sign-in server through the gateway, as an
@@ -572,8 +575,8 @@ after people have signed in.
   lets the check decide); then `./bin/gateway-limits.sh`.
 - `./bin/doctor.sh`, row **gateway limits**: OK when they are on (with the numbers, and how many office addresses
   aren't counted); WARN when they are off though the check is OK, or switched off in `.env`; SKIP while the client
-  addresses row isn't OK yet, or while the gateway image has no rate-limit plugin (the gateway pin before its first
-  build with it); FAIL when they are on while that row isn't OK (they may be throttling everyone:
+  addresses row isn't OK yet, or while the gateway image has no rate-limit plugin (a server still on an older gateway:
+  `./bin/update.sh` brings today's); FAIL when they are on while that row isn't OK (they may be throttling everyone:
   `./bin/gateway-limits.sh` switches them off), or when a setting is out of range.
 - The appliance controller doesn't switch them yet: under it they stay off, and the row says so.
 - Later (ADR-0047, proposed): live screen updates over Server-Sent Events will need the 20-minute answer limit lifted

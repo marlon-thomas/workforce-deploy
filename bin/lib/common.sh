@@ -329,9 +329,8 @@ alert_address_problems() {
 # ansible/roles/workforce/templates/env.j2; bin/check-hardening.py checks all three agree.
 # After a rebuild, take the digest from the build-gateway run's summary and move it into all three in one reviewed
 # change, then run bin/images-lock.py (images.lock). bin/digest-check.py fails daily while `latest` names other bytes.
-# Workforce issue 519: this digest is still the build of 210419d (run 42611283067), with the DuckDNS plugin only. Until
-# it moves to the first build with caddy-ratelimit, bin/gateway-limits.sh keeps the per-address limits off ("the
-# gateway image has no rate-limit plugin"); the time and size limits work on it already.
+# This digest is the build of 230dd1d (run 47841792598): Caddy 2.11.9 with both plugins, so the per-address limits
+# work on it (Workforce issue 519). The build pinned before it had the DuckDNS plugin only.
 GATEWAY_OWN_IMAGE="ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@sha256:e43f070e961688736b6560ff7be433288d12b8411cde6484a24d0877d50a30e7"
 
 # pin_gateway_image — a .env that names stock caddy (any tag or digest: installs before issue 519, and by its tag alone
