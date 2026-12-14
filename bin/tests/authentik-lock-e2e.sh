@@ -54,6 +54,9 @@
 #     step's own check still signs nobody in; reset-admin.sh ends a sign-in held for admin outright (issue 487);
 #   - Workforce issue 494: a completed sign-in is recorded by that own check, so one refused there or before has no
 #     record, one that finishes has exactly one, and a record that can't be written leaves the sign-in alone;
+#   - Workforce issue 481: with a mail server that refuses, a code and a reset link wait in the sign-in server's emails,
+#     and nothing the application's token can read about emails, code methods or sessions holds them; it can't have an
+#     email sent again;
 #   - the review of issue 474 (findings 1, 2): each policy made to raise inside its own guard refuses the sign-in
 #     (its deny stage's words, the code step still asked, or nobody signed in), and the gates at 20 and 100 refuse
 #     an error raised outside the guard too; reset-admin.sh removes every sign-in method and ends sessions and tokens.
@@ -129,7 +132,7 @@ AK_ENV=(-e TZ=Europe/London -e AUTHENTIK_POSTGRESQL__HOST=authentik-postgres -e 
   -e AUTHENTIK_REPUTATION__EXPIRY=900 -e AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS="$TRUSTED"
   -e SMTP_HOST=mail.e2e.test -e SMTP_PORT=2525 -e SMTP_FROM=workforce@example.org
   -e SIGN_IN_WORKPLACE_SOURCE_LIMIT=50 -e SIGN_IN_WORKPLACE_NETWORK_LIMIT=300 -e "CLIENT_ADDRESSES_CONFIRMED=203.0.113.64/28 2001:db8:100::/56")
-# The outgoing mail server: it answers, then refuses every recipient by name, so every email fails.
+# The outgoing mail server: it answers, then refuses every recipient by name, so every email fails (section 19).
 cat > "$WORK/t/mail.py" <<'PY'
 import socketserver
 class Refuses(socketserver.StreamRequestHandler):
@@ -1229,6 +1232,89 @@ check "474 errors: every policy put back" "$(inject)" "INJECTED 0"
 check "474 errors: 99 put back" "$(swap474 workforce-no-first-run-page workforce-password-replaced)" 1
 check "474 errors: no policy still raises" "$(sql "select count(*) from authentik_policies_expression_expressionpolicy where expression like '%workforce-e2e: injected%'")" 0
 check "474 errors: and admin signs in" "$(signedin 192.0.2.243 admin "$ADMIN_474B")" "next:xak-flow-redirect:admin"
+
+section 19
+# ---- 19. Workforce issue 481 (contract R.12.3): the application's token reads the sign-in server's emails (as tasks),
+# code methods and sessions. Here a mail server refuses everything, so three real emails are there in full, waiting to be
+# sent again: a first sign-in's code, a code for a saved method, and a reset link. Every answer the token gets is
+# searched for what the database holds: those codes and the link, the emails' own words, the code apps' keys and the
+# sessions' keys. And the token can't send an email again.
+api() { fc d "$IN" api "$@"; }
+PW_MIA="mia-$(openssl rand -hex 8)"
+akshell "
+from authentik.core.models import User
+from authentik.stages.authenticator_email.models import AuthenticatorEmailStage, EmailDevice
+from authentik.stages.email.models import EmailStage
+from authentik.tasks.models import Task
+Task.objects.filter(actor_name__endswith='.send_mail').delete()
+for name in ('mia', 'noa'):
+    u, _ = User.objects.update_or_create(username=name, defaults={'email': name + '@example.org', 'type': 'internal',
+        'attributes': {'workforce': {'codes': name + '@example.org'}}})
+    u.set_password('$PW_MIA'); u.save()
+EmailDevice.objects.update_or_create(user=u, name='email', defaults={'email': 'noa@example.org', 'confirmed': True, 'stage': AuthenticatorEmailStage.objects.first()})
+s, _ = EmailStage.objects.update_or_create(name='e2e-reset-link', defaults={'use_global_settings': True,
+    'subject': 'Choose a new password', 'template': 'email/password_reset.html'})
+print('STAGE', s.pk)" | sed -n 's/^STAGE //p' > "$WORK/stage"
+check "481: mia, at a first sign-in, is sent a code" "$(via 192.0.2.250 mia "$PW_MIA" | cut -d: -f1-2)" "next:ak-stage-authenticator-email"
+check "481: noa's saved method is sent one" "$(akshell "
+from authentik.stages.authenticator_email.models import EmailDevice
+from authentik.stages.authenticator_validate.challenge import select_challenge_email
+select_challenge_email(None, EmailDevice.objects.get(user__username='noa')); print('SENT')" | grep -c '^SENT$')" 1
+check "481: kim is sent a reset link" "$(api POST "/api/v3/core/users/$KIM_PK/recovery_email/" "$ROOT_TOKEN" "{\"email_stage\": \"$(cat "$WORK/stage")\"}" | j 'd["status"]')" 204
+LIST="/api/v3/tasks/tasks/?search=send_mail&ordering=-mtime&page_size=100"
+refused() { api GET "$LIST" "$TOKEN" | j 'sum("no such person here" in json.dumps(t) for t in d["body"]["results"])'; }
+for _ in $(seq 1 60); do [ "$(refused)" = 3 ] && break; sleep 2; done
+check "481: the mail server refused all three, and the application's token sees it" "$(refused)" 3
+check "481: sam signs in, with the app's code" "$(complete s "$IN" "$(xff 192.0.2.251)" sam "$PW_SAM" totp-sam.key)" "$DONE"
+# What must not be in an answer, from the database (this run's own throwaway values; only kinds and counts are printed).
+akshell "
+import html, json, re
+from authentik.core.models import Session
+from authentik.stages.authenticator_totp.models import TOTPDevice
+from authentik.tasks.models import Task
+from dramatiq import Message
+from dramatiq.encoder import PickleEncoder
+out = {'code': [], 'link': [], 'words': [], 'app key': [d.key for d in TOTPDevice.objects.all()], 'session key': [s.session_key for s in Session.objects.filter(authenticatedsession__isnull=False)]}
+for t in Task.objects.filter(actor_name__endswith='.send_mail'):
+    email = PickleEncoder().decode(bytes(t.message))['args'][0]
+    whole = '\n'.join([str(email['body'])] + [str(a[0]) for a in email['alternatives']])
+    text = html.unescape(re.sub(r'<[^>]*>', '\n', re.sub(r'(?s)<(style|head).*?</\1>', '', whole)))
+    link = re.findall(r'flow_token=([\w-]+)', html.unescape(whole))
+    out['link'] += sorted(set(link))
+    out['code'] += [] if link else sorted(set(re.findall(r'(?<![\w#.])\d{6}(?![\w.])', text)))
+    out['words'] += [str(email['subject'])] + sorted({l.strip() for l in text.split('\n') if len(l.strip()) > 30})
+print('SECRETS', json.dumps(out))" | sed -n 's/^SECRETS //p' > "$WORK/secrets.json"
+check "481: the emails in the database hold two codes, one link and their words; there are app keys and sessions" \
+  "$(j 'len(d["code"]), len(d["link"]), len(d["words"]) > 5, len(d["app key"]) > 2, len(d["session key"]) > 0' < "$WORK/secrets.json")" "(2, 1, True, True, True)"
+check "481: noa's code is the one saved with the method" "$(sql "select json_build_array(token) from authentik_stages_authenticator_email_emaildevice where email = 'noa@example.org'" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0] in json.load(open(sys.argv[1]))["code"])' "$WORK/secrets.json")" True
+TASK_IDS="$(sql "select message_id from authentik_tasks_task where actor_name like '%.send_mail'")"
+for path in "$LIST" "$LIST&aggregated_status=queued&aggregated_status=error&aggregated_status=rejected" /api/v3/tasks/tasks/status/ \
+    $(printf '/api/v3/tasks/tasks/%s/ ' $TASK_IDS) \
+    $(printf '/api/v3/authenticators/admin/%s/?page_size=500 ' all totp email) \
+    $(sql "select '/api/v3/authenticators/admin/all/?user=' || id from authentik_core_user where username in ('kim', 'mia', 'noa', 'sam')") \
+    "/api/v3/core/authenticated_sessions/?page_size=500"; do
+  printf '%s %s\n' "$path" "$(api GET "$path" "$TOKEN")"
+done > "$WORK/answers"
+hits() { # hits <file>: the kinds of secret found in it, as "kind: n"
+  python3 - "$WORK/secrets.json" "$1" <<'PY'
+import json, re, sys
+secrets, text = json.load(open(sys.argv[1])), open(sys.argv[2]).read()
+text += "\n" + text.encode().decode("unicode_escape", "replace")
+found = {k: sum(bool(re.search(r"(?<![\w.])%s(?![\w.])" % v if k == "code" else re.escape(v), text)) for v in vs) for k, vs in secrets.items()}
+print(", ".join("%s: %d" % f for f in found.items() if f[1]) or "none")
+PY
+}
+check "481: the token reads every one of them it asks for" "$(grep -c '{"status": 200, ' "$WORK/answers")" "$(grep -c . "$WORK/answers")"
+check "481: the three emails' tasks, kim's app and the sessions are in those answers" \
+  "$(grep -c 'no such person here' "$WORK/answers")/$(grep '/admin/totp/' "$WORK/answers" | grep -c 'kim')/$(grep '/authenticated_sessions/' "$WORK/answers" | grep -c '"uuid"')" "5/1/1"
+check "481: none holds a code, the link, an email's words, a code app's key or a session's key" "$(hits "$WORK/answers")" none
+# The search itself, on what does hold them (as the emails do).
+check "481: (the search finds them where they are)" "$(hits "$WORK/secrets.json")" "$(j '", ".join("%s: %d" % (k, len(v)) for k, v in d.items())' < "$WORK/secrets.json")"
+# An email that has failed for good can be sent again in authentik; not with this token.
+KIM_TASK="$(sql "update authentik_tasks_task set state = 'rejected', eta = null where message_id = (select message_id from authentik_tasks_task where actor_name like '%.send_mail' order by message_id limit 1) returning message_id" | head -n 1)"
+check "481: a failed email can't be sent again with the application's token" "$(api POST "/api/v3/tasks/tasks/$KIM_TASK/retry/" "$TOKEN" '{}' | j 'd["status"]'):$(sql "select state from authentik_tasks_task where message_id = '$KIM_TASK'")" 403:rejected
+check "481: (it can with an administrator's)" "$(api POST "/api/v3/tasks/tasks/$KIM_TASK/retry/" "$ROOT_TOKEN" '{}' | j 'd["status"]')" 204
+akshell "from authentik.tasks.models import Task; Task.objects.filter(actor_name__endswith='.send_mail').delete()" >/dev/null
 
 echo "authentik lock on the pinned authentik ($AK_IMAGE): ${PASS} passed, ${FAILN} failed"
 [ "$FAILN" -eq 0 ]
