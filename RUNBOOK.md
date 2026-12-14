@@ -921,6 +921,8 @@ To move the pin, append the new version to `LADDER` in that script, then run
 `./bin/tests/authentik-lock-e2e.sh` (the whole sign-in on a live authentik, `reset-admin.sh` included), and set each
 one's `VERIFIED_AUTHENTIK` to the new version once it passes: `bin/tests/blueprint-test.sh` fails until you do. An
 error in a sign-in policy refuses the sign-in (every policy's guard), so a broken one would refuse every sign-in.
+Run `./bin/tests/authentik-brand-e2e.sh` too (GitHub also runs it on a branch that moves the pin): every install and
+update repairs authentik's default brand with the program it tests (`ansible/roles/authentik/files/brand-repair.py`).
 
 If a step fails, fix the cause and re-run the script: it resumes from the version that is running.
 To go back instead, read `authentik_version` from the `pre-authentik-upgrade` backup's `MANIFEST`,

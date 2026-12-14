@@ -1,0 +1,40 @@
+# sign-in-brands — bin/tests/authentik-brand-e2e.sh on a live authentik at the compose.yaml pin: the default brand after
+# the Workforce blueprint is applied, and the repair of two brands named authentik-default, which every install and
+# update runs (ansible/roles/authentik/files/brand-repair.py: it merges and deletes rows in the sign-in server's
+# database; Workforce issue 507). A new authentik with a changed brand model, or a change to the repair, must fail here
+# and not on a first install. It takes twenty minutes or more, so it has a workflow of its own beside validate.yml, and
+# runs only when something it tests has changed. The decision alone, without an authentik: bin/tests/brand-repair-test.sh,
+# in validate.yml on every push.
+name: sign-in-brands
+on:
+  push:
+    paths:
+      - compose.yaml                 # the authentik and PostgreSQL pins
+      - ansible/roles/authentik/**   # the blueprint, the repair, and the tasks that run it
+      - authentik/**                 # how the sign-in server starts here
+      - branding/authentik-templates/**
+      - bin/tests/authentik-brand-e2e.sh
+      - .github/workflows/sign-in-brands.yml
+  pull_request:
+    paths:   # the same as above (bin/ci-validate.sh checks)
+      - compose.yaml                 # the authentik and PostgreSQL pins
+      - ansible/roles/authentik/**   # the blueprint, the repair, and the tasks that run it
+      - authentik/**                 # how the sign-in server starts here
+      - branding/authentik-templates/**
+      - bin/tests/authentik-brand-e2e.sh
+      - .github/workflows/sign-in-brands.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  brands:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: The default sign-in brand, and the repair of two, on a live authentik (the pin)
+        run: |
+          python3 -c 'import jinja2, yaml' 2>/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q python3-jinja2 python3-yaml; }
+          ./bin/tests/authentik-brand-e2e.sh

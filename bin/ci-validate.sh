@@ -4,6 +4,7 @@
 # pushing. Touches no host and starts no container.
 #   1. bash -n on every shell script
 #      and nothing busybox on musl refuses (a regular-expression bound over 255, flock -w)
+#      and every live test (bin/tests/*-e2e.sh) is run by a workflow
 #   2. python byte-compile of every python script (no __pycache__ written)
 #   3. `docker compose config -q` for compose.yaml (+ each overlay) against a
 #      placeholder env file — catches YAML/interpolation breakage at PR time,
@@ -32,6 +33,28 @@ for f in bin/*.sh bin/lib/*.sh bin/tests/*.sh; do
   [ -e "$f" ] || continue
   bash -n "$f" || bad "syntax: $f"
 done
+
+echo "== every live test runs in CI"
+# The tests that need containers aren't run below, so a workflow must run each: bin/tests/authentik-brand-e2e.sh, the
+# only live test of a repair that deletes rows in the sign-in server's database, was run by none (Workforce issue 507).
+# A workflow that runs only when some files change must look for the same ones on a push and on a pull request.
+python3 -I - bin/tests/*-e2e.sh <<'PY' || bad "a live test that CI doesn't run"
+import glob, re, sys
+files = {p: open(p, encoding="utf-8").read() for p in sorted(glob.glob(".github/workflows/*.yml"))}
+run = "\n".join(line for t in files.values() for line in t.splitlines() if not line.lstrip().startswith("#"))
+failed = False
+for test in sys.argv[1:]:
+    if not re.search(r"^\s*(- )?(run: )?\./" + re.escape(test) + r"(\s|$)", run, re.M):
+        print("FAIL %s is run by no workflow in .github/workflows" % test)
+        failed = True
+for path, t in files.items():
+    lists = [re.findall(r"^      - (\S+)", m, re.M) for m in re.findall(r"^    paths:[^\n]*\n((?:      - [^\n]*\n)+)", t, re.M)]
+    if any(one != lists[0] for one in lists):
+        print("FAIL %s doesn't look for the same files on a push and on a pull request" % path)
+        failed = True
+sys.exit(1 if failed else 0)
+PY
+[ "$RC" -ne 0 ] || echo "ok   every bin/tests/*-e2e.sh is run by a workflow"
 
 echo "== busybox: the controller image and the backup container"
 # Their sed, grep, awk and flock are busybox on musl (bin/tests/controller-busybox-e2e.sh runs the self-tests

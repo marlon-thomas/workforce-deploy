@@ -15,7 +15,8 @@
 #      afterwards does the same for a second brand that came during the apply; and while a brand's row is held by
 #      somebody else nothing is changed, and the two are named;
 #   each apply applies again (an update applies it every time).
-# Needs Docker (pulls the pinned images) and python3 with jinja2 and yaml (Ansible's). Five to twenty minutes. Every container and
+# Needs Docker (pulls the pinned images) and python3 with jinja2 and yaml (Ansible's). Twenty minutes to an hour, by how
+# busy the machine is. CI runs it when what it tests changes (.github/workflows/sign-in-brands.yml). Every container and
 # network it makes is removed at the end. Exit 0 = all pass.
 #   ./bin/tests/authentik-brand-e2e.sh
 set -uo pipefail
