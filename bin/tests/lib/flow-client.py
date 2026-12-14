@@ -263,6 +263,13 @@ def main():
             except ValueError:
                 who = None
         print(json.dumps(dict(last, me=me.status_code, username=who)))
+    elif cmd == "page":                       # page <mark> <json list of steps>: one browser, kept in
+        # /state/<mark>.page between calls (its cookies, the page it is on), so the test can do things in between. The
+        # answers of every step, one after another: see Page.
+        page = Page(args[0])
+        out = [page.step(*step) for step in json.loads(args[1])]
+        page.keep()
+        print(json.dumps(out))
     elif cmd == "address":                    # address: what the sign-in server sees as this client's address
         r = session().get(executor("workforce-client-address"), timeout=30)
         print(json.dumps(outcome(r)))
@@ -298,6 +305,115 @@ def main():
             "content-type", "") else r.text[:300]}))
     else:
         sys.exit("unknown command " + cmd)
+
+
+class Page:
+    """One browser at the code page (Workforce issue 347). Each answer has the outcome, plus what the code page is told
+    about its email method: the device id shown ("-1" while an email is held back) and the note ("workforce")."""
+
+    def __init__(self, mark):
+        import os
+        import pickle
+        self.path = "/state/%s.page" % mark
+        self.s, self.slug, self.email, self.csrf = session(), "default-authentication-flow", None, {}
+        if os.path.exists(self.path):
+            jar, self.slug, self.email, self.csrf = pickle.load(open(self.path, "rb"))
+            self.s.cookies.update(jar)
+            self.s.headers.update(self.csrf)
+
+    def keep(self):
+        import pickle
+        pickle.dump((self.s.cookies, self.slug, self.email, self.csrf), open(self.path, "wb"))
+
+    def told(self, r, step):
+        out = dict(outcome(r), step=step, status=r.status_code)
+        try:
+            listed = r.json().get("device_challenges") or []
+        except ValueError:
+            listed = []
+        for entry in listed:
+            if entry.get("device_class") == "email":
+                out["uid"] = str(entry.get("device_uid"))
+                out["note"] = (entry.get("challenge") or {}).get("workforce")
+                if out["uid"] != "-1":
+                    self.email = {k: entry.get(k) for k in ("device_class", "device_uid", "challenge", "last_used")}
+        return out
+
+    def choice(self, **more):
+        """What the page sends to be emailed a code: the email method as it was listed."""
+        chosen = dict(self.email or {"device_class": "email", "device_uid": "1", "challenge": {}, "last_used": None})
+        return dict({"component": "ak-stage-authenticator-validate", "selected_challenge": chosen}, **more)
+
+    def step(self, do, *args):
+        url = executor(self.slug)
+        if do == "start":                     # start <name> <password>: a new sign-in, up to the code step
+            self.s, self.email, self.csrf = session(), None, {}
+            self.slug = "default-authentication-flow"
+            self.s.get(executor(self.slug), timeout=30)
+            self.s.post(executor(self.slug), json={"component": "ak-stage-identification", "uid_field": args[0]}, timeout=30)
+            return self.told(self.s.post(executor(self.slug), json={"component": "ak-stage-password", "password": args[1]},
+                                         timeout=30), do)
+        if do == "open":                      # open <flow>: signed in, another of authentik's pages (with its CSRF)
+            self.slug = args[0]
+            first = self.told(self.s.get(executor(self.slug), timeout=30), do)
+            page = "%s/if/flow/%s/" % (BASE, self.slug)
+            self.s.get(page, timeout=30, headers={"Accept": "text/html"})
+            self.csrf = {"Referer": page, "X-authentik-CSRF": self.s.cookies.get("authentik_csrf") or ""}
+            self.s.headers.update(self.csrf)
+            return first
+        if do == "get":                       # get: the page loaded again (it doesn't ask for a code by itself here)
+            return self.told(self.s.get(url, timeout=30), do)
+        if do == "ask":                       # ask [<method>]: a code by email, as "Send a new code" and the page do
+            return self.told(self.s.request(args[0] if args else "POST", url, json=self.choice(), timeout=30), do)
+        if do == "code":                      # code <code> [with]: a code typed (with: and a new one asked for at once)
+            body = self.choice(code=args[0]) if len(args) > 1 else {"component": "ak-stage-authenticator-validate", "code": args[0]}
+            return self.told(self.s.post(url, json=body, timeout=30), do)
+        if do == "wait":
+            import time
+            time.sleep(args[0])
+            return {"step": do}
+        if do == "together":                  # together <n>: n asks at the same moment; their notes' "sent"
+            answers, gate = [None] * args[0], threading.Barrier(args[0])
+            jar = self.s.cookies
+
+            def fire(i):
+                s = session()
+                s.cookies.update(jar)
+                s.headers.update(self.csrf)
+                gate.wait()
+                answers[i] = self.told(s.post(url, json=self.choice(), timeout=60), do)
+
+            threads = [threading.Thread(target=fire, args=(i,)) for i in range(args[0])]
+            for x in threads:
+                x.start()
+            for x in threads:
+                x.join()
+            return {"step": do, "sent": sorted(bool((a.get("note") or {}).get("sent")) for a in answers)}
+        if do == "me":                        # me: who this browser is signed in as (None: nobody)
+            me = self.s.get(BASE + "/api/v3/core/users/me/", timeout=30)
+            return {"step": do, "username": (me.json().get("user") or {}).get("username") if me.status_code == 200 else None}
+        if do == "token":                     # token <client id> <secret> <redirect uri>: Workforce's own sign-in from here,
+            # its ID token's amr and the claim about the email method
+            import base64
+            from urllib.parse import parse_qs, urlencode, urlparse
+            client, secret, back = args
+            r = self.s.get(BASE + "/application/o/authorize/?" + urlencode({"client_id": client, "redirect_uri": back,
+                "response_type": "code", "scope": "openid profile email workforce", "state": "s", "nonce": "n"}),
+                timeout=30, allow_redirects=False)
+            to = r.headers.get("Location", "")
+            if not to.startswith(back):       # by way of authentik's consent flow (implicit: it answers with where to go)
+                parts = urlparse(to)
+                self.s.get(BASE + parts.path + "?" + parts.query, timeout=30, headers={"Accept": "text/html"})
+                to = self.s.get(executor([x for x in parts.path.split("/") if x][-1], parts.query), timeout=30).json().get("to", "")
+            code = parse_qs(urlparse(to).query).get("code", [""])[0]
+            r = session().post(BASE + "/application/o/token/", timeout=30, data={"grant_type": "authorization_code",
+                "code": code, "redirect_uri": back, "client_id": client, "client_secret": secret})
+            if r.status_code != 200:
+                return {"step": do, "status": r.status_code, "body": r.text[:300], "to": to[:200]}
+            part = r.json()["id_token"].split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+            return {"step": do, "amr": claims.get("amr"), "set_up": claims.get("workforce_email_code_set_up", "no such claim")}
+        raise SystemExit("unknown step " + do)
 
 
 def totp(hexkey, step=30, digits=6):

@@ -283,6 +283,37 @@ its recovery, below).
 All of this needs the sign-in server to see each person's own address (§7a). "Sign-in limits" in Workforce's Setup
 isn't ready until the health check's "client addresses" row is OK.
 
+### Sign-in codes by email: how many a person is sent
+
+Workforce issue 347. The sign-in server itself limits the emails, however they are asked for (the code page opening, a
+reload, "Send a new code", a new sign-in, the "Use an authenticator app" page, or a program asking it directly):
+
+- **at most one a minute, and 6 in any 15 minutes** (the first one and 5 new ones); then nothing for 15 minutes from the
+  sixth. It is counted for each account, and for each email address when two accounts share one, in the sign-in
+  server's database: a new browser or a restart changes nothing, and two requests at the same moment send one email;
+- **a refused email changes nothing else.** The code box stays and the newest code sent still works (for 10 minutes).
+  The page says when the next one can be asked for ("We can’t send you any more codes for now. You can ask for another
+  at 14:20…"), and to ask the manager to check the address if none has arrived;
+- **it is apart from wrong codes.** Asking for a code never counts as a wrong one, and a wrong code never uses up an
+  email. Nothing lifts the limit but time, and nobody needs to: the person can still sign in with the newest code.
+
+Each email allowed is an event in the sign-in server's own log of events (`custom_workforce_sign_in_code_email`), and so
+is a refusal, at most one a minute (`custom_workforce_sign_in_code_email_refused`). `doctor.sh`'s "sign-in code emails"
+row warns about emails that couldn't be sent, and about unusually many. If the limit can't be worked out (its database
+query fails, say), no code is sent, the page says to try again in a minute, and `docker compose logs authentik-server`
+has a line "an error in a sign-in policy" naming `workforce-code-email-limit`.
+
+**When the version with this limit is first installed** there is nothing to do by hand. Anyone part way through signing
+in (or on the "Use an authenticator app" page) at that moment starts again from the first page, because a sign-in begun
+before the limit wouldn't be held to it; people already signed in notice nothing. One that was being answered at that
+very second can slip through, and the next update ends it. To look for one by hand:
+
+```bash
+docker exec -i -w / workforce-deploy-authentik-server-1 ak shell -c "exec(open('/tmp/wf-sign-in-hardening.py').read())"
+```
+
+It ends with "sign-in hardening converged", and says before that how many it found and started again, if any.
+
 ### admin's way back in
 
 When `admin`'s password is lost, use "Forgot your password?" on the sign-in page: it emails a link to the recovery
@@ -928,6 +959,10 @@ If a step fails, fix the cause and re-run the script: it resumes from the versio
 To go back instead, read `authentik_version` from the `pre-authentik-upgrade` backup's `MANIFEST`,
 then run `./bin/upgrade-authentik.sh --hold <that version>` and `./bin/restore.sh <that backup>`.
 `restore.sh` refuses a sign-in database from a different authentik version.
+
+**The limit on sign-in code emails** (Workforce issue 347; §6, "Sign-in codes by email") rests on how authentik's code
+step works in the version it was checked against, so `bin/tests/blueprint-test.sh` fails when the pin moves. Check the
+list beside `LOCK_VERIFIED` in that test against the new version's source before running `authentik-lock-e2e.sh`.
 
 ## Updating PostgreSQL
 

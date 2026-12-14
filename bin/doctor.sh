@@ -365,9 +365,10 @@ fi
 # --- sign-in code emails the sign-in server couldn't send in the last day (Workforce issue 290). authentik keeps a
 # failed send only as a failed send_mail task; counted inside it, no addresses read. Shown in Setup -> Server health
 # through the health watch, and with the latest error in Setup -> Email delivery.
-# Issue 290: also unusually many in the last hour. The sign-in page asks for a new code at most once a minute, three
-# times, but authentik itself sends one whenever it's asked, so someone with a person's password could ask for many:
-# more than 30 in an hour, and four times the last week's hourly average, is a warning.
+# Issue 290: also unusually many in the last hour. Since issue 347 the sign-in server itself sends a person at most one
+# code a minute and 6 in 15 minutes (the blueprint's workforce-code-email-limit); this still catches many people's
+# codes asked for at once, or the limit not working: more than 30 in an hour, and four times the last week's hourly
+# average, is a warning.
 if docker compose ps --status running -q authentik-server 2>/dev/null | grep -q .; then
   # shellcheck disable=SC2016
   CODE_ROW="$(docker compose exec -T authentik-server ak shell -c 'from datetime import timedelta

@@ -234,7 +234,8 @@ contract & onboarding magic links) go through a durable ledger: rows are only
   default; or port 465). An older installer wrote `SIGNIN_SMTP_STARTTLS=false` into every `.env`: `update.sh` and
   the installer set it to true while there is no sign-in route, but if you add the route by hand before the next
   update, check that line too (`doctor.sh` fails a route without encryption). The sign-in page's "Send a new code" button is
-  `branding/authentik-templates/if/flow.html` (authentik's own page, extended), next to the code email's words.
+  `branding/authentik-templates/if/flow.html` (authentik's own page, extended), next to the code email's words. The
+  sign-in server sends each person at most one code a minute and 6 in 15 minutes (RUNBOOK §6).
 - **Staff email sending alerts** (Workforce issue 290): the mail server reports what staff send to the api
   (`MAIL_EVENTS_URL`, set in `compose.yaml`; private network only). A mailbox that reaches its sending limit or
   sends far more than usual is a line on Today and a `mail volume` warning in `doctor.sh`.

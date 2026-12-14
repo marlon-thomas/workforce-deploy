@@ -59,7 +59,14 @@
 #     email sent again;
 #   - the review of issue 474 (findings 1, 2): each policy made to raise inside its own guard refuses the sign-in
 #     (its deny stage's words, the code step still asked, or nobody signed in), and the gates at 20 and 100 refuse
-#     an error raised outside the guard too; reset-admin.sh removes every sign-in method and ends sessions and tokens.
+#     an error raised outside the guard too; reset-admin.sh removes every sign-in method and ends sessions and tokens;
+#   - Workforce issues 347 and 468: the sign-in server sends a person at most one code a minute and 6 in 15 minutes,
+#     whichever sign-in, page or request asks (two accounts with one address together; five asks at one moment send
+#     one); a seventh isn't sent, while the newest code still signs in; asking is never a wrong code and a wrong code
+#     uses up no email; a first and an ordinary sign-in, a wrong code and paused codes work as before, and Workforce
+#     gets a first sign-in's code as a checked one; an address changed meanwhile gets the next code; an error holds the
+#     email back and nothing else; a code step an error skipped signs nobody in (32, and 100 without it; 15 and 20 on
+#     the authenticator-app page); sign-in-hardening.py starts again the sign-ins planned before the limit.
 # Needs Docker (pulls the pinned images) and python3 with jinja2 (Ansible's). Fifteen to forty-five minutes (the blueprint's
 # two applies take most of it on a busy machine). Every container and
 # network it makes is removed at the end. Exit 0 = all pass.
@@ -1170,8 +1177,7 @@ check "474: and admin signs in with its new password" "$(fc s "$IN" signin --hea
   "next:xak-flow-redirect"
 
 section 18
-# ---- 18. Workforce issue 474 review, findings 1 and 2: an error refuses. In authentik 2026.8.5 an error inside an
-# expression policy is "fails" (failure_result covers PolicyException only), so each policy's own guard answers the
+# ---- 18. Workforce issue 474 review, findings 1 and 2: an error refuses, by each policy's own guard, which answers the
 # refusing value. Each policy below is made to raise inside its guard (a line just after its "try:"), then a sign-in
 # that would otherwise go on is tried from a fresh source; then the policy is put back. "outside" raises just before
 # the guard instead (as authentik would raise around a policy): the gates at 20 and 100 still refuse.
@@ -1255,7 +1261,9 @@ EmailDevice.objects.update_or_create(user=u, name='email', defaults={'email': 'n
 s, _ = EmailStage.objects.update_or_create(name='e2e-reset-link', defaults={'use_global_settings': True,
     'subject': 'Choose a new password', 'template': 'email/password_reset.html'})
 print('STAGE', s.pk)" | sed -n 's/^STAGE //p' > "$WORK/stage"
-check "481: mia, at a first sign-in, is sent a code" "$(via 192.0.2.250 mia "$PW_MIA" | cut -d: -f1-2)" "next:ak-stage-authenticator-email"
+# (Since issue 347 the code step sends a first sign-in's code too, when the page asks for it; section 20.)
+check "481: mia, at a first sign-in, is sent a code" "$(fc s "$IN" page --headers "$(xff 192.0.2.250)" mia "[[\"start\", \"mia\", \"$PW_MIA\"], [\"ask\"]]" \
+  | j 'd[0]["result"], d[0]["component"], d[1]["note"]["sent"]')" "('next', 'ak-stage-authenticator-validate', True)"
 check "481: noa's saved method is sent one" "$(akshell "
 from authentik.stages.authenticator_email.models import EmailDevice
 from authentik.stages.authenticator_validate.challenge import select_challenge_email
@@ -1314,6 +1322,217 @@ check "481: (the search finds them where they are)" "$(hits "$WORK/secrets.json"
 KIM_TASK="$(sql "update authentik_tasks_task set state = 'rejected', eta = null where message_id = (select message_id from authentik_tasks_task where actor_name like '%.send_mail' order by message_id limit 1) returning message_id" | head -n 1)"
 check "481: a failed email can't be sent again with the application's token" "$(api POST "/api/v3/tasks/tasks/$KIM_TASK/retry/" "$TOKEN" '{}' | j 'd["status"]'):$(sql "select state from authentik_tasks_task where message_id = '$KIM_TASK'")" 403:rejected
 check "481: (it can with an administrator's)" "$(api POST "/api/v3/tasks/tasks/$KIM_TASK/retry/" "$ROOT_TOKEN" '{}' | j 'd["status"]')" 204
+akshell "from authentik.tasks.models import Task; Task.objects.filter(actor_name__endswith='.send_mail').delete()" >/dev/null
+
+section 20
+# ---- 20. Workforce issues 347 and 468: the sign-in server limits code emails (one a minute, 6 in 15 minutes, then 15
+# minutes' wait), and nothing else about a sign-in changes: a first and an ordinary sign-in, a wrong code, a new code and
+# an account whose codes are paused. flow-client.py's page is one browser, its session kept between calls, so the test
+# can look at the database and move records back in time in between.
+NOCODE="We couldn’t check your sign-in code. Please sign in again."
+PW_20="code-$(openssl rand -hex 8)"
+page() { local mark="$1" at="$2"; shift 2; fc s "$IN" page --headers "$(xff "$at")" "$mark" "$1"; }   # page <mark> <source> <json steps>
+NOTE='def n(x): return "held" if not x else "%s %s %s" % ("sent" if x["sent"] else "not sent", x["reason"], x["left"])'
+# said20 <python over d>: prints d's steps with n(note) to hand
+said20() { python3 -c "
+import json, sys
+$NOTE
+d = json.loads(sys.stdin.read())
+print(eval(sys.argv[1]))" "$1"; }
+mails() { sql "select count(*) from authentik_tasks_task where actor_name like '%.send_mail'"; }
+codenow() { sql "select token from authentik_stages_authenticator_email_emaildevice d join authentik_core_user u on u.id = d.user_id where u.username = '$1'"; }
+wrongcode() { case "$(codenow "$1")" in 000000) echo 000001 ;; *) echo 000000 ;; esac; }
+pk_of() { sql "select id from authentik_core_user where username = '$1'"; }
+# code_mail <name>: the limit's records for them, as "sent/refused"; tried <name>: wrong-code count, as "codes typed/right"
+code_mail() { sql "select count(*) filter (where action = 'custom_workforce_sign_in_code_email') || '/' || count(*) filter (where action = 'custom_workforce_sign_in_code_email_refused') from authentik_events_event where (context->>'workforce_user')::int = $(pk_of "$1")"; }
+tried() { sql "select count(*) filter (where action = 'custom_workforce_code_try') || '/' || count(*) filter (where action = 'custom_workforce_code_right') from authentik_events_event where action like 'custom_workforce_code_%' and (context->>'wf_user_pk')::int = $(pk_of "$1")"; }
+# justnow <name>: their newest code email was sent this second, however slow this machine is
+justnow() { sql "update authentik_events_event set created = now() where event_uuid = (select event_uuid from authentik_events_event where action = 'custom_workforce_sign_in_code_email' and (context->>'workforce_user')::int = $(pk_of "$1") order by created desc limit 1)" >/dev/null; }
+# later <name> <interval> [codes]: this person's code-email records (and wrong codes) moved back, as if it were later
+later() {
+  sql "update authentik_events_event set created = created - interval '$2' where action like 'custom_workforce_sign_in_code_email%' and (context->>'workforce_user')::int = $(pk_of "$1")" >/dev/null
+  [ -z "${3:-}" ] || sql "update authentik_events_event set created = created - interval '$2' where action like 'custom_workforce_code_%' and (context->>'wf_user_pk')::int = $(pk_of "$1")" >/dev/null
+}
+akshell "
+from authentik.core.models import User
+from authentik.tasks.models import Task
+Task.objects.filter(actor_name__endswith='.send_mail').delete()
+for name, mailbox in (('ola', 'ola'), ('ravi', 'ravi'), ('una', 'una'), ('gus', 'shared'), ('hal', 'shared'), ('fern', 'fern-old'), ('ivo', 'ivo')):
+    u, _ = User.objects.update_or_create(username=name, defaults={'email': mailbox + '@example.org', 'type': 'internal',
+        'attributes': {'workforce': {'codes': mailbox + '@example.org'}}})
+    u.set_password('$PW_20'); u.save()
+print('people ready')" >/dev/null
+
+# ola's first sign-in: no set-up step; the code step, which sends nothing until it is asked.
+r="$(page ola 192.0.3.1 "[[\"start\", \"ola\", \"$PW_20\"]]")"
+check "347: ola's first sign-in: on to the code step, nothing sent yet" "$(said20 'd[0]["component"], d[0]["uid"].isdigit(), d[0]["note"]' <<< "$r")/$(mails)" "('ak-stage-authenticator-validate', True, None)/0"
+check "347: with an email method made for her, at her address" \
+  "$(sql "select d.name || '|' || d.email || '|' || d.confirmed from authentik_stages_authenticator_email_emaildevice d join authentik_core_user u on u.id = d.user_id where u.username = 'ola'")" "Code by email|ola@example.org|true"
+r="$(page ola 192.0.3.1 '[["ask"]]')"; FIRST="$(codenow ola)"
+check "347: the page asks: one email, and the page is told" "$(said20 'n(d[0]["note"]), d[0]["component"]' <<< "$r")/$(mails)" "('sent wait 5', 'ak-stage-authenticator-validate')/1"
+justnow ola
+r="$(page ola 192.0.3.1 '[["ask"], ["get"], ["ask", "PUT"], ["ask"]]')"
+check "347: asked again within the minute (a reload too): not sent, and the page is told why" \
+  "$(said20 'n(d[0]["note"]), d[0]["uid"], n(d[3]["note"]), 0 < d[3]["note"]["retry_at"] - d[3]["note"]["now"] <= 60' <<< "$r")/$(mails)" "('not sent wait 0', '-1', 'not sent wait 0', True)/1"
+check "347: a held-back email leaves the code there was" "$([ "$(codenow ola)" = "$FIRST" ] && echo same)" same
+r="$(page ola 192.0.3.1 "[[\"code\", \"$(wrongcode ola)\"], [\"me\"], [\"wait\", 2], [\"code\", \"$FIRST\"], [\"me\"], [\"token\", \"e2e-client\", \"e2e-not-a-secret\", \"https://app.e2e.test/login/oauth2/code/oidc\"]]")"
+check "347: a wrong code: asked again, nobody signed in, no stale note" "$(said20 'd[0]["result"], d[0]["component"], d[0]["note"], d[0]["uid"] != "-1", d[1]["username"]' <<< "$r")" "('error', 'ak-stage-authenticator-validate', None, True, None)"
+check "347: the right code: ola is signed in" "$(said20 'd[3]["result"], d[3]["component"], d[4]["username"]' <<< "$r")" "('next', 'xak-flow-redirect', 'ola')"
+check "347: what Workforce gets: the code counts (mfa), and nothing says a set-up proved one" "$(said20 '"mfa" in (d[5].get("amr") or []), d[5].get("set_up")' <<< "$r")" "(True, None)"
+check "468: asking was never a wrong code: two typed, one right; one email, one refusal" "$(tried ola)/$(code_mail ola)" "2/1/1/1"
+check "494: one completed sign-in recorded" "$(signed 192.0.3.1)" "$(pk_of ola)"
+# An ordinary sign-in, later: the same method, a code asked for and typed.
+later ola '61 seconds'
+r="$(page ola 192.0.3.1 "[[\"start\", \"ola\", \"$PW_20\"], [\"ask\"]]")"
+check "347: an ordinary sign-in, a minute later: a new code" "$(said20 'n(d[1]["note"])' <<< "$r")/$(mails)" "sent wait 4/2"
+check "347: and it signs ola in" "$(page ola 192.0.3.1 "[[\"code\", \"$(codenow ola)\"], [\"me\"]]" | said20 'd[0]["component"], d[1]["username"]')" "('xak-flow-redirect', 'ola')"
+
+# ravi: six in 15 minutes, whichever sign-in and connection asks; then none, though the newest code still works.
+MAILS0="$(mails)"; got=""
+for i in 1 2 3 4 5 6; do
+  case $i in 1|3|5) steps="[[\"start\", \"ravi\", \"$PW_20\"], [\"ask\"]]" ;; *) steps='[["ask"]]' ;; esac
+  got="$got$(page "ravi$(( (i + 1) / 2 ))" "192.0.3.$(( 10 + i ))" "$steps" | said20 'n(d[-1]["note"])'), "
+  later ravi '61 seconds'
+done
+check "347: the first code and 5 new ones, a minute apart, go" "$got$(( $(mails) - MAILS0 ))" "sent wait 5, sent wait 4, sent wait 3, sent wait 2, sent wait 1, sent cooldown 0, 6"
+r="$(page ravi3 192.0.3.17 '[["ask"]]')"
+check "347: a seventh in 15 minutes isn't sent" "$(said20 'n(d[0]["note"]), 600 < d[0]["note"]["retry_at"] - d[0]["note"]["now"] <= 840' <<< "$r")/$(( $(mails) - MAILS0 ))" "('not sent cooldown 0', True)/6"
+check "347: nor for a new sign-in, from another connection" "$(page ravi4 192.0.3.18 "[[\"start\", \"ravi\", \"$PW_20\"], [\"ask\"]]" | said20 'n(d[1]["note"])')/$(( $(mails) - MAILS0 ))" "not sent cooldown 0/6"
+W="$(wrongcode ravi)"
+r="$(page ravi3 192.0.3.17 "[[\"code\", \"$W\"], [\"wait\", 2], [\"code\", \"$W\"], [\"wait\", 3], [\"code\", \"$W\"], [\"wait\", 5], [\"code\", \"$W\"], [\"wait\", 9], [\"code\", \"$(codenow ravi)\"], [\"me\"]]")"
+check "468: after all that asking he still has his five tries: four wrong codes, then the right one signs him in" \
+  "$(said20 '[x["result"] for x in d if x["step"] == "code"], d[-1]["username"]' <<< "$r")/$(tried ravi)" "(['error', 'error', 'error', 'error', 'next'], 'ravi')/5/1"
+later ravi '14 minutes'
+check "347: 15 minutes after the sixth, codes go again" "$(page ravi4 192.0.3.18 '[["ask"]]' | said20 'n(d[0]["note"])')" "sent wait 5"
+
+# una: wrong codes use up no email, and an account whose codes are paused is refused as before.
+MAILS0="$(mails)"
+page una 192.0.3.21 "[[\"start\", \"una\", \"$PW_20\"], [\"ask\"]]" >/dev/null
+W="$(wrongcode una)"
+r="$(page una 192.0.3.21 "[[\"code\", \"$W\"], [\"code\", \"$W\"], [\"code\", \"$W\"], [\"code\", \"$W\"], [\"code\", \"$W\"], [\"wait\", 17], [\"code\", \"$(codenow una)\"], [\"me\"]]")"
+check "347: una: five wrong codes, then even the right one is refused" "$(said20 'd[6]["result"], d[6]["message"], d[7]["username"]' <<< "$r")" "('denied', '$CODES. Wait 15 minutes, then sign in again, and we’ll send you a new code.', None)"
+r="$(page una2 192.0.3.22 "[[\"start\", \"una\", \"$PW_20\"], [\"ask\"]]")"
+check "347: while that lasts a new sign-in gets no code step and no email" "$(said20 'd[0]["result"], d[0]["message"][:34], d[1].get("note")' <<< "$r")/$(( $(mails) - MAILS0 ))" "('denied', '$CODES', None)/1"
+later una '16 minutes' codes
+sql "update authentik_events_event set created = now() - interval '2 minutes' where action = 'custom_workforce_sign_in_code_email' and (context->>'workforce_user')::int = $(pk_of una)" >/dev/null
+r="$(page una2 192.0.3.22 "[[\"start\", \"una\", \"$PW_20\"], [\"ask\"]]")"
+check "468: afterwards: a new code, the second of her six (the wrong codes used up none)" "$(said20 'd[0]["component"], n(d[1]["note"])' <<< "$r")" "('ak-stage-authenticator-validate', 'sent wait 4')"
+check "347: and it signs una in" "$(page una2 192.0.3.22 "[[\"code\", \"$(codenow una)\"], [\"me\"]]" | said20 'd[0]["component"], d[1]["username"]')" "('xak-flow-redirect', 'una')"
+
+# Two accounts with one address share its allowance; requests at the same moment send one email.
+MAILS0="$(mails)"
+check "347: gus and hal share an address: gus asks five times at one moment" "$(page gus 192.0.3.31 "[[\"start\", \"gus\", \"$PW_20\"], [\"together\", 5]]" | said20 'd[1]["sent"]')/$(( $(mails) - MAILS0 ))" "[False, False, False, False, True]/1"
+justnow gus
+check "347: hal, the next moment: not sent" "$(page hal 192.0.3.32 "[[\"start\", \"hal\", \"$PW_20\"], [\"ask\"]]" | said20 'n(d[1]["note"])')/$(( $(mails) - MAILS0 ))" "not sent wait 0/1"
+
+# fern's address is changed by HR while her code page is open: Workforce removes the email method, then gives the new one.
+page fern 192.0.3.41 "[[\"start\", \"fern\", \"$PW_20\"], [\"ask\"]]" >/dev/null
+akshell "
+from authentik.core.models import User
+from authentik.stages.authenticator_email.models import EmailDevice
+u = User.objects.get(username='fern'); EmailDevice.objects.filter(user=u).delete()
+u.email = 'fern-new@example.org'; u.attributes['workforce']['codes'] = u.email; u.save()
+print('moved')" >/dev/null
+MAILS0="$(mails)"
+check "347: fern's open page, the old method gone: nothing is sent to the old address" "$(page fern 192.0.3.41 '[["ask"]]' | said20 'd[0]["result"]')/$(( $(mails) - MAILS0 ))" "error/0"
+justnow fern
+r="$(page fern 192.0.3.41 '[["get"], ["ask"]]')"
+check "347: loaded again: the new address's own method, which is sent the code a minute later" \
+  "$(said20 'n(d[1]["note"])' <<< "$r")/$(later fern '61 seconds'; page fern 192.0.3.41 '[["ask"]]' | said20 'n(d[0]["note"])')/$(sql "select string_agg(d.email, ' ') from authentik_stages_authenticator_email_emaildevice d join authentik_core_user u on u.id = d.user_id where u.username = 'fern'")" \
+  "not sent wait 0/sent wait 4/fern-new@example.org"
+
+# The "Use an authenticator app" page: its email code counts towards the same limit, and the app's QR code needs it.
+APP=workforce-authenticator-app
+later ola '61 seconds'
+r="$(page ola 192.0.3.1 "[[\"open\", \"$APP\"], [\"ask\"], [\"ask\"]]")"
+check "347: ola's authenticator-app page: an email code first, the third of her same six, and held to a minute too" \
+  "$(said20 'd[0]["component"], n(d[1]["note"]), n(d[2]["note"])' <<< "$r")" "('ak-stage-authenticator-validate', 'sent wait 3', 'not sent wait 0')"
+r="$(page ola 192.0.3.1 "[[\"code\", \"$(wrongcode ola)\"], [\"wait\", 2], [\"code\", \"$(codenow ola)\"], [\"get\"]]")"
+check "347: and only the right code shows the app's QR code" "$(said20 'd[0]["component"], d[2]["component"], d[3]["component"]' <<< "$r")" "('ak-stage-authenticator-validate', 'ak-stage-authenticator-totp', 'ak-stage-authenticator-totp')"
+
+# Errors: the email is held back and the code step still runs; a code step that didn't run lets nobody through.
+later ivo '1 hour'
+page ivo 192.0.3.51 "[[\"start\", \"ivo\", \"$PW_20\"], [\"ask\"]]" >/dev/null; later ivo '61 seconds'
+sql "create function e2e_no_mail_record() returns trigger language plpgsql as \$\$ begin raise exception 'e2e: no record'; end \$\$" >/dev/null
+sql "create trigger e2e_no_mail_record before insert on authentik_events_event for each row when (new.action = 'custom_workforce_sign_in_code_email') execute function e2e_no_mail_record()" >/dev/null
+MAILS0="$(mails)"
+r="$(page ivo 192.0.3.51 '[["ask"]]')"
+check "347: a code email that can't be recorded isn't sent, and the page is told" "$(said20 'n(d[0]["note"]), d[0]["component"]' <<< "$r")/$(( $(mails) - MAILS0 ))" "('not sent error 0', 'ak-stage-authenticator-validate')/0"
+check "347: the server's log names the policy and the kind of error" "$(docker logs --since 1m "$P-server" 2>&1 | grep 'an error in a sign-in policy' | grep -c '"policy": "workforce-code-email-limit"')" 1
+check "347: the code ivo already has still signs him in" "$(page ivo 192.0.3.51 "[[\"code\", \"$(codenow ivo)\"], [\"me\"]]" | said20 'd[0]["component"], d[1]["username"]')" "('xak-flow-redirect', 'ivo')"
+sql "drop trigger e2e_no_mail_record on authentik_events_event; drop function e2e_no_mail_record()" >/dev/null
+SRC=100
+case347() { # case347 <policy> <inside|outside> <expected>: sam's right password, the policy made to raise
+  SRC=$((SRC + 1))
+  check "347: error ($2 the guard of $1): injected" "$(inject "$1" "$2")" "INJECTED 1"
+  has "347: error ($2 the guard of $1)" "$(via "192.0.3.$SRC" sam "$PW_SAM")" "$3"
+}
+for p in workforce-email-code-ready workforce-code-email-limit; do case347 "$p" inside "next:ak-stage-authenticator-validate"; done
+for p in workforce-email-code-ready workforce-code-email-limit; do case347 "$p" outside "next:ak-stage-authenticator-validate"; done
+check "347: 32's own check failing: injected" "$(inject workforce-no-code-checked inside)" "INJECTED 1"
+check "347: even a right code is refused then" "$(complete s "$IN" "$(xff 192.0.3.111)" sam "$PW_SAM" totp-sam.key)" "denied:ak-stage-access-denied:$NOCODE"
+for where in inside outside; do
+  check "347: error ($where the guard of workforce-code-checked): injected" "$(inject workforce-code-checked "$where")" "INJECTED 1"
+  check "347: at the login: admin, with no code step, isn't signed in" "$(signedin "192.0.3.12$([ "$where" = inside ] && echo 1 || echo 2)" admin "$ADMIN_474B" | cut -d: -f3)" None
+done
+check "347: every policy put back" "$(inject)" "INJECTED 0"
+# An error authentik itself meets around a policy of the code step counts as "fails", and the step is skipped. Stood in
+# for here by a policy that always fails (workforce-no-first-run-page) in its place; on a deny stage it never refuses.
+instead() { # instead <flow> <order> <policy bound there> <policy to put in its place>
+  akshell "
+from authentik.flows.models import FlowStageBinding
+from authentik.policies.models import PolicyBinding
+from authentik.policies.expression.models import ExpressionPolicy
+pb = PolicyBinding.objects.get(target=FlowStageBinding.objects.get(target__slug='$1', order=$2), policy__name='$3')
+pb.policy = ExpressionPolicy.objects.get(name='$4'); pb.save()
+print('SWAPPED')" | grep -c '^SWAPPED$'; }
+NO=workforce-no-first-run-page
+check "347: the code step skipped" "$(instead default-authentication-flow 30 workforce-code-email-limit "$NO")" 1
+later ivo '1 hour'
+check "347: 32 refuses, with its words" "$(page ivo2 192.0.3.52 "[[\"start\", \"ivo\", \"$PW_20\"], [\"me\"]]" | said20 'd[0]["message"], d[1]["username"]')" "('$NOCODE', None)"
+check "347: 32 set aside too" "$(instead default-authentication-flow 32 workforce-no-code-checked "$NO")" 1
+check "347: the login's own check: ivo, with no code checked, isn't signed in, and no sign-in is recorded" \
+  "$(page ivo2 192.0.3.52 "[[\"start\", \"ivo\", \"$PW_20\"], [\"me\"]]" | said20 'd[1]["username"]')/$(signed 192.0.3.52)" None/none
+check "347: 32 put back" "$(instead default-authentication-flow 32 "$NO" workforce-no-code-checked)" 1
+# A code typed into a sign-in whose code step is then skipped: recorded as typed, never as a completed sign-in.
+check "347: (the code step back)" "$(instead default-authentication-flow 30 "$NO" workforce-code-email-limit)" 1
+page ivo3 192.0.3.53 "[[\"start\", \"ivo\", \"$PW_20\"]]" >/dev/null
+check "347: ivo at the code step, which then is skipped, and 32 set aside" \
+  "$(instead default-authentication-flow 30 workforce-code-email-limit "$NO")/$(instead default-authentication-flow 32 workforce-no-code-checked "$NO")" 1/1
+check "347: a wrong code typed then is no way in, and leaves no completed sign-in" \
+  "$(page ivo3 192.0.3.53 "[[\"code\", \"$(wrongcode ivo)\"], [\"me\"]]" | said20 'd[1]["username"]')/$(signed 192.0.3.53)" None/none
+check "347: both put back" "$(instead default-authentication-flow 30 "$NO" workforce-code-email-limit)/$(instead default-authentication-flow 32 "$NO" workforce-no-code-checked)" 1/1
+# The same on the authenticator-app page: its email code step skipped, 15 refuses; 15 aside, 20 shows no QR code. The
+# code gus signs in with a moment before is the sign-in's, not this page's.
+check "347: gus signs in" "$(page gus 192.0.3.31 "[[\"code\", \"$(codenow gus)\"], [\"me\"]]" | said20 'd[1]["username"]')" gus
+check "347: the app page's email code skipped" "$(instead "$APP" 10 workforce-code-email-limit "$NO")" 1
+check "347: the app page refuses" "$(page gus 192.0.3.31 "[[\"open\", \"$APP\"]]" | said20 'd[0]["result"], d[0]["message"]')" "('denied', '$NOCODE')"
+check "347: 15 set aside" "$(instead "$APP" 15 workforce-no-code-checked "$NO")" 1
+check "347: and still no QR code" "$(page gus 192.0.3.31 "[[\"open\", \"$APP\"], [\"get\"]]" | said20 '"ak-stage-authenticator-totp" in [x["component"] for x in d]')" False
+check "347: both put back" "$(instead "$APP" 10 "$NO" workforce-code-email-limit)/$(instead "$APP" 15 "$NO" workforce-no-code-checked)" 1/1
+check "347: and sam signs in, with the app's code" "$(complete s "$IN" "$(xff 192.0.3.112)" sam "$PW_SAM" totp-sam.key)" "$DONE"
+
+# Sign-ins planned before the limit (an update installs it while people sign in): sign-in-hardening.py, as the converge
+# runs it, starts those again and leaves the others. Here the plan is made while the check at 32 is elsewhere.
+guard32() { akshell "
+from authentik.flows.models import Flow, FlowStageBinding
+b = FlowStageBinding.objects.get(stage__name='workforce-no-code-checked', order=32)
+b.target = Flow.objects.get(slug='$1'); b.save()
+from authentik.flows.planner import CACHE_PREFIX
+from authentik.flows.signals import delete_cache_prefix
+delete_cache_prefix(CACHE_PREFIX + '*')   # (authentik drops the plans it kept for the new flow only)
+print('MOVED')" | grep -c '^MOVED$'; }
+harden() { docker exec -i -w / "$P-server" ak shell -c "$(cat "$REPO/ansible/roles/authentik/files/sign-in-hardening.py")" 2>/dev/null | grep '^sign-in hardening\|sign-in(s)' | tr '\n' ';'; }
+harden >/dev/null
+later ravi '1 hour' codes; later una '1 hour' codes
+page new 192.0.3.61 "[[\"start\", \"ravi\", \"$PW_20\"], [\"ask\"]]" >/dev/null
+check "347: (the check at 32 away, as before this version)" "$(guard32 default-user-settings-flow)" 1
+check "347: a sign-in planned then, at its code step" "$(page old 192.0.3.62 "[[\"start\", \"una\", \"$PW_20\"], [\"ask\"]]" | said20 'n(d[1]["note"])')" "sent wait 5"
+check "347: (32 back)" "$(guard32 default-authentication-flow)" 1
+check "347: the converge starts that one again" "$(harden)" "1 sign-in(s) or authenticator-app page(s) from before the code-email limit started again;sign-in hardening converged;"
+check "347: its code is worth nothing now: back to the name" "$(page old 192.0.3.62 "[[\"code\", \"$(codenow una)\"], [\"get\"], [\"me\"]]" | said20 'd[1]["component"], d[2]["username"]')" "('ak-stage-identification', None)"
+check "347: the other goes on" "$(page new 192.0.3.61 "[[\"code\", \"$(codenow ravi)\"], [\"me\"]]" | said20 'd[0]["component"], d[1]["username"]')" "('xak-flow-redirect', 'ravi')"
+check "347: run again: nothing to do" "$(harden)" "sign-in hardening converged;"
 akshell "from authentik.tasks.models import Task; Task.objects.filter(actor_name__endswith='.send_mail').delete()" >/dev/null
 
 echo "authentik lock on the pinned authentik ($AK_IMAGE): ${PASS} passed, ${FAILN} failed"

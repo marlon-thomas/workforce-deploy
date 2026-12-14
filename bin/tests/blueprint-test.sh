@@ -84,7 +84,8 @@ check("its policy says no", any("id: wf-no-first-run" in e and "return False" in
 
 # Any refusing policy we bind on a gate must not be outvoted: its target needs all of its policies to pass.
 for e in entries:
-    if "policybinding" in e and ("wf-no-first-run" in e or "wf-password-may-try" in e or "wf-password-unchanged" in e):
+    if "policybinding" in e and ("wf-no-first-run" in e or "wf-password-may-try" in e or "wf-password-unchanged" in e
+                                 or "wf-code-checked" in e):
         m = re.search(r"target: !KeyOf ([\w-]+)", e)
         target = next((t for t in entries if m and ("id: " + m.group(1) + "\n") in t), "")
         check("the target of a refusing binding needs all its policies (%s)" % (m.group(1) if m else "?"),
@@ -136,6 +137,54 @@ check("24: the try marked right, after the password and its guard", order(right)
 check("29: wrong codes, before the code step", "failure_result: true" in bound("wf-too-many-tries-codes-binding", "wf-codes-paused"))
 check("30: each code typed recorded, never skipping the code step (it passes, an error too)",
       "failure_result: true" in bound("wf-code-step-binding", "wf-code-try"))
+# Workforce issue 347: the sign-in server limits code emails. Its two policies sit on the code step, before
+# workforce-code-try (3), re-checked on every request to it; their guards and bindings answer yes on an error (checked
+# below for every policy), so they can never skip it. code-email-limit-test.sh tests the logic, authentik-lock-e2e.sh
+# runs it all live.
+ready_b, limit_b, try_b = (bound("wf-code-step-binding", k) for k in ("wf-email-code-ready", "wf-code-email-limit", "wf-code-try"))
+check("347: on the code step, in this order: the email method made (1), the limit (2), the code tried recorded (3)",
+      (order(ready_b), order(limit_b), order(try_b)) == (1, 2, 3))
+check("347: which is re-checked on every request", order(step) == 30 and "re_evaluate_policies: true" in step
+      and "evaluate_on_plan: false" in step)
+limit_p = next((e for e in entries if "id: wf-code-email-limit\n" in e), "")
+check("347: the limit includes its decision, and nothing else does", "{% include 'sign-in-code-email-limit.py' %}" in limit_p
+      and text.count("{% include 'sign-in-code-email-limit.py' %}") == 1)
+limit_ak = limit_p.split("# ---- the authentik part ----\n")[-1]
+check("347: any error holds the email back before the guard answers",
+      "\n            except Exception:\n                wf_hold(challenges)\n                wf_note(challenges, {\"sent\": False, "
+      "\"reason\": \"error\"," in limit_ak and "\n                raise\n        except Exception as wf_error:\n" in limit_ak)
+check("468: the limit and the count of wrong codes know nothing of each other: no reputation point taken or given back, no "
+      "shared code", not any(w in limit_p for w in ("update_score", "eputation", "workforce-sign-in-code", "wf_code_try", "wf_shared")))
+validate = next((e for e in entries if "name: default-authentication-mfa-validation }" in e), "")
+check("347: authentik's own email set-up step (no limit possible) is never offered", "not_configured_action: deny" in validate)
+ready_p = next((e for e in entries if "id: wf-email-code-ready\n" in e), "")
+claim = next((e for e in entries if "id: workforce-invite-scope\n" in e), "")
+made_here = re.search(r'made_here = "([^"]+)"', ready_p)
+check("347: a method made before any code was typed is never taken for one set up by typing it",
+      bool(made_here) and 'exclude(\n            name="%s")' % made_here.group(1) in claim)
+check("347: it is made from the account as the primary database has it now, never as the sign-in remembers it",
+      'User.objects.using("default").filter(pk=getattr(request.user, "pk", None), is_active=True)' in ready_p
+      and "request.user.email" not in ready_p and ready_p.count("request.user") == 1)
+confirm = next((e for e in entries if "id: wf-confirm-by-email-binding\n" in e), "")
+check("347: the authenticator-app page's email code counts towards the same limit",
+      order(confirm) == 10 and "re_evaluate_policies: true" in confirm and bound("wf-confirm-by-email-binding", "wf-code-email-limit"))
+for flow, deny_at, gate_id, gate_at in (("default-authentication-flow", 32, "wf-login-binding", 100),
+                                        ("wf-authenticator-app-flow", 15, "wf-app-qr-code-binding", 20)):
+    b = binding(flow, "wf-no-code-checked-stage")
+    check("347: %s: no code checked, no further: %d, with words" % (flow, deny_at), order(b) == deny_at
+          and "re_evaluate_policies: true" in b and "evaluate_on_plan: false" in b)
+    g = next((e for e in entries if "id: " + gate_id + "\n" in e), "")
+    gb = bound(gate_id, "wf-code-checked")
+    check("347: %s: and %d only with a yes" % (flow, gate_at), order(g) == gate_at and "re_evaluate_policies: true" in g
+          and "evaluate_on_plan: false" in g and "failure_result: false" in gb and order(gb) == 0)
+check("347: at the login, asked before the check that records a completed sign-in",
+      order(bound("wf-login-binding", "wf-code-checked")) < order(bound("wf-login-binding", "wf-password-unchanged")))
+for key in ("wf-no-code-checked", "wf-code-checked"):
+    e = next((x for x in entries if "id: " + key + "\n" in x), "")
+    check("347: " + key + ": decided by the code step's own record", '(plan.context.get("auth_method_args") or {}).get("mfa_devices")' in e)
+check("347: its words", "We couldn’t check your sign-in code. Please sign in again." in
+      next((e for e in entries if "id: wf-no-code-checked-stage\n" in e), ""))
+
 check("the old locks are removed", all(any(k in e and "state: absent" in e for e in entries) for k in
       ("name: workforce-too-many-tries }", "name: workforce-too-many-tries-by-account }")))
 for key in ("wf-password-paused", "wf-password-may-try", "wf-password-right", "wf-code-try", "wf-codes-paused"):
@@ -282,7 +331,7 @@ for e in entries:
     if m:
         ids[m.group(1)] = e
 deny_stages = set(k for k, e in ids.items() if e.startswith("model: authentik_stages_deny.denystage"))
-MUST_RUN = {"wf-code-step-binding"}
+MUST_RUN = {"wf-code-step-binding", "wf-confirm-by-email-binding"}
 def refusing_for_target(key):
     e = ids.get(key, "")
     m = re.search(r"stage: !KeyOf ([\w-]+)", e)
@@ -340,7 +389,7 @@ for e in entries:
                          '                                  error=type(wf_error).__name__)',
                          "            except Exception:", "                pass", "            return %s" % v])
     guarded += 1
-check("every guarded policy counted (23)", guarded == 23)
+check("every guarded policy counted (27)", guarded == 27)
 check("no guard logs an error's text (finding 7)", "str(wf_error)" not in text)
 
 # Final review of the controller bundle, findings 1 and 5: authentik 2026.8.5 runs each policy of a binding in the
@@ -430,6 +479,8 @@ for f in "$REPO"/gateway/Caddyfile "$REPO"/gateway/Caddyfile.duckdns "$REPO"/gat
 done
 check "the converge closes the first-run page" "$(grep -c 'Setup.set(True)' "$REPO/ansible/roles/authentik/files/sign-in-hardening.py")" 1
 check "and moves the score's floor below the lock" "$(grep -c 'reputation_lower_limit = -100' "$REPO/ansible/roles/authentik/files/sign-in-hardening.py")" 1
+check "it starts again any sign-in or app page planned before the code-email limit (issue 347; code-email-limit-test.sh, section 4)" \
+  "$(grep -c '^def left_over(plan):' "$REPO/ansible/roles/authentik/files/sign-in-hardening.py")" 1
 check "the converge runs it" "$(grep -c "ak shell -c \"exec(open(./tmp/wf-sign-in-hardening.py.)" "$REPO/ansible/roles/authentik/tasks/main.yml")" 1
 RESET="$REPO/bin/reset-admin.sh"
 check "the operator's recovery removes every sign-in method of every class authentik has (new problem 6, issue 487)" \
@@ -497,6 +548,23 @@ check "authentik-policies-e2e.sh was run on the pinned authentik (set VERIFIED_A
 # on every request to it (ReevaluateMarker, cache off); (5) a policy's write to the flow plan is saved with stage_ok;
 # (6) a flow's refusing policy's message reaches the access-denied answer; (7) the events API filters by action and
 # orders by -created; (8) no other place checks a password (the OAuth token endpoint takes app-password tokens only).
+# The limit on code emails (issue 347) relies on more, so check these too; section 20 of that test runs the limit:
+# (9) the code step emails a code only for a POST whose selected_challenge, validated by its DeviceChallenge serializer,
+#     has the device_class and device_uid of an entry of the plan's "goauthentik.io/stages/authenticator_validate/
+#     device_challenges", and checks a typed code by device class only (stages/authenticator_validate/stage.py:
+#     validate_selected_challenge, _challenge_allowed), so a held-back email never stops a code being checked;
+# (10) its policies run in the web process, for every method, before the step, with the flow plan itself in
+#      request.context["flow_plan"] and the step's own request (REST framework's, parsed once) in request.http_request;
+# (11) a reply to a request with no code renders that list again, so the page sees our note (challenge_invalid);
+# (12) a checked code's method is recorded in plan.context["auth_method_args"]["mfa_devices"] (validate), which also puts
+#      "mfa" in the ID token's amr;
+# (13) no other step in our flows emails a code: authentik's email set-up stage does, on GET and on a POST without a
+#      code, with no binding of its own, so "not configured" must refuse and never insert it;
+# (14) Event.objects hides expired events (lib/models.py ExpiringManager); including_expired() doesn't;
+# (15) sessions are rows of authentik.core.models.Session whose session_data SessionStore.decode/encode read and write,
+#      the plan under "authentik/flows/plan" (sign-in-hardening.py removes left-over plans);
+# (16) authentik's code page asks for a code when it opens, in a request of its own whose reply it ignores (our flow.html
+#      reads it), and never sends selected_challenge with a typed code, so it never sees a held-back method in its list.
 LOCK_VERIFIED="$(sed -n 's/^VERIFIED_AUTHENTIK=//p' "$HERE/authentik-lock-e2e.sh")"
 check "authentik-lock-e2e.sh was run on the pinned authentik (issue 462; set its VERIFIED_AUTHENTIK once it passes)" \
   "$(grep -c "image: ghcr.io/goauthentik/server:${LOCK_VERIFIED}@sha256:" "$REPO/compose.yaml")" 2
@@ -523,8 +591,15 @@ check "authentik's MFA page offers no delete" "$(grep -c '^ak-user-settings-mfa 
 FLOW="$REPO/branding/authentik-templates/if/flow.html"
 check "the sign-in page extends authentik's own" "$(head -1 "$FLOW")" '{% extends "if/flow.html" %}'
 check "and adds only its script" "$(grep -c '{% block scripts %}' "$FLOW")" 1
-check "it limits new codes" "$(grep -c 'var MOST = 3;' "$FLOW")" 1
-check "and ends with asking the manager" "$(grep -c 'ask your manager to check your email address' "$FLOW")" 1
+check "it limits new codes as the server does (issue 347)" "$(grep -c 'var MOST = 5;' "$FLOW")" 1
+check "a minute between them, the first included" "$(grep -cE 'var (FIRST_WAIT|WAIT) = 60;' "$FLOW")" 2
+LIMIT_PY="$REPO/ansible/roles/authentik/templates/sign-in-code-email-limit.py"
+check "(the server's own values: a minute, the first and 5 new ones)" \
+  "$(grep -cE '^WF_GAP = 60 |^WF_MOST = 6 |^WF_WINDOW = 15 \* 60 |^WF_COOLDOWN = 15 \* 60 ' "$LIMIT_PY")" 4
+check "it shows what the server decided" "$(grep -c 'c.challenge && c.challenge.workforce' "$FLOW")" 1
+check "and ends with asking the manager (after its own 5, or the server's wait)" "$(grep -c 'ask your manager to check your email address' "$FLOW")" 2
+check "what it hides is really gone (authentik's own button style would keep it on the page)" \
+  "$(grep -cE '\.hidden = ' "$FLOW")/$(grep -c 'el.style.display = yes ? "none" : "";' "$FLOW")/$(grep -cE '^ +hide\((button|link), (true|false)\);' "$FLOW")" 1/1/9
 check "authentik's server reads it" "$(grep -c '\./branding/authentik-templates:/templates:ro' "$REPO/compose.yaml")" 2
 check "the code email is still there" "$(test -f "$REPO/branding/authentik-templates/workforce-sign-in-code.html" && echo yes)" yes
 if command -v node >/dev/null 2>&1; then

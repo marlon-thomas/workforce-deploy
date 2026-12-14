@@ -553,6 +553,8 @@ REFUSING = {  # the answer that refuses, by where it is bound (deny stage or a s
     "workforce-client-address": False, "workforce-nobody": False, "workforce-emergency-password-not-here": False,
     "workforce-only-the-emergency-administrator": False, "workforce-code-try": True, "workforce-codes-paused": True,
     "workforce-password-seen": True, "workforce-password-replaced": True, "workforce-password-unchanged": False,
+    "workforce-email-code-ready": True, "workforce-code-email-limit": True, "workforce-no-code-checked": True,
+    "workforce-code-checked": False,
 }
 def rendered_policies():
     """{name: source} for every expression policy in the blueprint that isn't removed, as authentik would hold it."""
@@ -749,7 +751,7 @@ for name, src in sorted(policies.items()):
     check(name + ": (outside a guard the error escapes, which authentik answers with fails)", escaped, True)
 
 # ---- the files are Jinja includes: nothing that Jinja would read as its own
-for name in ("password-pause.py", "code-tries.py", "password-unchanged.py"):
+for name in ("password-pause.py", "code-tries.py", "password-unchanged.py", "sign-in-code-email-limit.py"):
     src = open(os.path.join(TEMPLATES, name), encoding="utf-8").read()
     check(name + " has no Jinja delimiters", re.findall(r"\{\{|\}\}|\{%|%\}|\{#|#\}", src), [])
 bp = open(os.path.join(TEMPLATES, "workforce-app.yaml.j2"), encoding="utf-8").read()

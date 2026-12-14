@@ -62,13 +62,15 @@ entries:
       description: Links this login to the staff record it was invited for
       # authentik's user-write stage treats "_" in an attribute key as a path separator, so the
       # invitation's `attributes.workforce_invite` is stored as attributes.workforce.invite.
-      # ADR-0039: workforce_email_code_set_up is when the account's email-code method was set up, which authentik
-      # does only after the person typed the code it sent. authentik's amr says "mfa" only when its code step
-      # checks a code against an existing method, so a first sign-in that set the method up would otherwise look
-      # like no code at all and be asked for a second one; Workforce counts this instead (SecondStep.proven).
+      # ADR-0039: workforce_email_code_set_up is when the account's email-code method was set up by authentik's own
+      # set-up step, which does it only after the person typed the code it sent: Workforce counts that code
+      # (SecondStep.proven), because authentik's amr says "mfa" only when its code step checked one. Since issue 347
+      # every code is checked by the code step, a first sign-in's included, so amr says "mfa" for them all. A method made
+      # beforehand (workforce-email-code-ready names it "Code by email") proves nothing was typed, so it never counts here.
       expression: |
         from authentik.stages.authenticator_email.models import EmailDevice
-        device = EmailDevice.objects.filter(user=request.user, confirmed=True).order_by("-created").first()
+        device = EmailDevice.objects.filter(user=request.user, confirmed=True).exclude(
+            name="Code by email").order_by("-created").first()
         return {
             "workforce_invite": (request.user.attributes.get("workforce") or {}).get("invite"),
             "workforce_email_code_set_up": int(device.created.timestamp()) if device else None,
@@ -261,17 +263,18 @@ entries:
     attrs: { order: 40 }
 
   # ---------- Errors refuse (Workforce issue 474 review, findings 1 and 2) ----------
-  # In authentik 2026.8.5 an ordinary error inside an expression policy doesn't reach the binding's failure_result
-  # (that covers authentik's PolicyException only): the evaluator answers "fails" (PolicyResult(False)), and a negated
-  # binding turns that into "passes". On a deny stage's binding, or on a binding that runs a step that must run, "fails"
-  # lets the sign-in through. So every policy bound here keeps its own code inside one guard,
+  # In authentik 2026.8.5 an error inside an expression policy gives the binding's failure_result (tried on a live one for
+  # issue 347), but one authentik meets around the policy is "fails" whatever failure_result says, and a negated binding
+  # can turn "fails" into "passes". On a deny stage's binding, or on a binding that runs a step that must run, "fails"
+  # lets the sign-in through. So nothing rests on failure_result: every policy bound here keeps its code inside one guard,
   #     try: ... except Exception: (a log line naming the kind of error only) return <the answer that refuses>
-  # with the answer written out: True on a deny stage's binding and on a step that must run (the code step), False on a
-  # gate (a flow, the password step, the login step) and on a check of a typed password. No binding is negated: a check
-  # that must hold is a policy answering yes for "go on" (workforce-password-may-try at 20, workforce-password-unchanged
-  # at 100). failure_result says the same as the guard. An error authentik raises around a policy, before its code
-  # runs, can't be caught here and still counts as "fails"; for a sign-in the gates at 20 (no password checked) and 100
-  # (no login without the password step's record) hold then. bin/tests/blueprint-test.sh checks the shape and
+  # with the answer written out: True on a deny stage's binding and on a step that must run (the code step, and the
+  # authenticator-app page's email code), False on a gate (a flow, the password step, the login step, that page's QR
+  # code) and on a check of a typed password. No binding is negated: a check that must hold is a policy answering yes for
+  # "go on" (workforce-password-may-try at 20, workforce-code-checked and workforce-password-unchanged at 100).
+  # failure_result says the same as the guard. An error authentik raises around a policy, before its code runs, can't be
+  # caught here and still counts as "fails"; for a sign-in the gates at 20 (no password checked) and 100 (no login
+  # without a checked code and the password step's record) hold then. bin/tests/blueprint-test.sh checks the shape and
   # bin/tests/password-pause-test.sh runs every policy with an error injected; authentik-lock-e2e.sh does it live.
 
   # ---------- ADR-0024: passwords — reset by link, never set by someone else ----------
@@ -499,12 +502,16 @@ entries:
   # let anyone with nothing set up straight through. Now someone with no code method yet gets the email one,
   # proved by the first code (it goes to the account's email, which Workforce set), and nobody is excused
   # because of a recent code elsewhere (last_auth_threshold 0): staying signed in is the session's job.
+  # Issue 347: the email method is made just before this step (workforce-email-code-ready, below), so the code
+  # always comes from this step, where the sign-in server limits how often it is sent. authentik's own set-up
+  # step for it (inserted when nothing is set up) sends codes with no limit anyone can add, so it is never used
+  # here: with nothing set up, this step refuses rather than offering it.
   - model: authentik_stages_authenticator_validate.authenticatorvalidatestage
     identifiers: { name: default-authentication-mfa-validation }
     attrs:
       name: default-authentication-mfa-validation
       device_classes: [email, totp]
-      not_configured_action: configure
+      not_configured_action: deny
       configuration_stages:
         - !Find [authentik_stages_authenticator_email.authenticatoremailstage, [name, workforce-email-code]]
       last_auth_threshold: seconds=0
@@ -580,6 +587,203 @@ entries:
                 pass
             return True
     state: present
+
+  # ---------- Workforce issue 347 (ADR-0039, amendment of 11 November 2026): the sign-in server limits code emails ----------
+  # authentik sends a new code whenever the code step is asked for one (its page asks when it opens, on every reload,
+  # and the "Send a new code" button asks again), and has no setting to limit that. These two policies are bound to
+  # the code step, which authentik re-checks on every request to it (re_evaluate_policies), before the step itself
+  # runs. Both always pass, an error included (their guards), so neither can skip the code step; they act only by what
+  # they do before it runs. The limit has nothing to do with the count of wrong codes (workforce-code-try, below):
+  # asking for a code is never a wrong code, and a wrong code never uses up an email.
+  #
+  # 1. The email method is made, if the person has no code method yet, so that every code comes from the code step
+  #    (see the step above): at the account's email, which Workforce set and stamped (attributes.workforce.codes), as
+  #    the database has them now and not as the sign-in's plan remembers them (HR may have changed the address since
+  #    the password was typed). The person still has to type the code sent to it. One made here a moment before its
+  #    address was changed is made again at the new one, so codes never keep going to the old address. Made
+  #    before any code was typed, it has a name of its own, "Code by email": the Workforce claim above doesn't take it
+  #    for proof that a code was typed.
+  - model: authentik_policies_expression.expressionpolicy
+    id: wf-email-code-ready
+    identifiers: { name: workforce-email-code-ready }
+    attrs:
+      name: workforce-email-code-ready
+      expression: |
+        # ---- the authentik part ----
+        try:
+            from django.db import connections, transaction
+            from authentik.core.models import User
+            from authentik.stages.authenticator_email.models import AuthenticatorEmailStage, EmailDevice
+            from authentik.stages.authenticator_totp.models import TOTPDevice
+            made_here = "Code by email"
+            account = User.objects.using("default").filter(pk=getattr(request.user, "pk", None), is_active=True)
+            def missing(user):
+                """The address to make the email method for, or None when there is nothing to make."""
+                if user is None:
+                    return None
+                # The emergency administrator gets no codes (ADR-0039 §5).
+                if (user.username == "admin" and getattr(user, "type", "") == "internal" and not user.is_superuser
+                        and not ak_is_group_member(user, name="authentik Admins")):
+                    return None
+                stamped = str(((user.attributes or {}).get("workforce") or {}).get("codes") or "").strip().lower()
+                if not stamped or stamped != str(user.email or "").strip().lower():
+                    return None   # no checked address: the step before (wf-ask-hr) has already said to ask HR
+                if TOTPDevice.objects.using("default").filter(user=user, confirmed=True).exists():
+                    return None
+                methods = EmailDevice.objects.using("default").filter(user=user, confirmed=True)
+                if any(m.name != made_here or m.email.strip().lower() == stamped for m in methods):
+                    return None
+                return user.email
+            if missing(account.first()) is None:
+                return True
+            with transaction.atomic(using="default"):
+                with connections["default"].cursor() as cursor:
+                    cursor.execute("SET LOCAL lock_timeout = '5s'")
+                    cursor.execute("SET LOCAL statement_timeout = '10s'")
+                # The account's row is held while the method is made, so a change of address comes before or after it.
+                user = account.select_for_update(no_key=True).first()
+                address = missing(user)
+                if address is not None:
+                    EmailDevice.objects.using("default").filter(user=user, name=made_here).exclude(email=address).delete()
+                    EmailDevice.objects.using("default").update_or_create(user=user, email=address, defaults=dict(
+                        stage=AuthenticatorEmailStage.objects.get(name="workforce-email-code"),
+                        confirmed=True, name=made_here))
+            return True
+        except Exception as wf_error:
+            try:
+                ak_logger.warning("workforce: an error in a sign-in policy, so it refuses", policy="workforce-email-code-ready",
+                                  error=type(wf_error).__name__)
+            except Exception:
+                pass
+            return True
+  - model: authentik_policies.policybinding
+    identifiers: { target: !KeyOf wf-code-step-binding, policy: !KeyOf wf-email-code-ready }
+    attrs: { order: 1, enabled: true, failure_result: true }
+
+  # 2. The limit. Every request that would send a code email is decided here, per person (the account signing in,
+  #    never anything the browser says) and per mailbox (two accounts may share an address), under PostgreSQL
+  #    advisory locks (with timeouts) so that two requests at once are decided one after the other. "Would send" is
+  #    read from the request exactly as the code step reads it: a POST (review, round 3: no other method reaches the
+  #    step's answer handling), the same parsed request.data (round 2: reading the raw body again could see something
+  #    else), and the choice as authentik's own DeviceChallenge serializer validates it.
+  #    Each code email allowed is recorded as an authentik event (custom_workforce_sign_in_code_email), kept at least
+  #    an hour whatever the event retention, which is the count: it is in the database, so it holds across page
+  #    reloads, new sign-ins, every worker and a restart, and it is the audit record of codes sent. The decision
+  #    itself is ansible/roles/authentik/templates/sign-in-code-email-limit.py, included here and tested on its own
+  #    (bin/tests/code-email-limit-test.sh); bin/tests/authentik-lock-e2e.sh runs the whole of it on a live authentik.
+  #    A refused code email is held back for that request only (wf_hold): the code box stays, and any code already
+  #    sent still works. The reply tells the sign-in page when the next one can be asked for (wf_note).
+  #    If anything here fails, the email is held back, the kind of error is in the sign-in server's log (the guard),
+  #    and the code step still runs.
+  #    This relies on how authentik 2026.8.5 runs the code step: bin/tests/blueprint-test.sh fails when the authentik
+  #    version changes, until the limit has been checked again (the list is in that test).
+  - model: authentik_policies_expression.expressionpolicy
+    id: wf-code-email-limit
+    identifiers: { name: workforce-code-email-limit }
+    attrs:
+      name: workforce-code-email-limit
+      expression: |
+{% filter indent(8, true) %}
+{% include 'sign-in-code-email-limit.py' %}
+{% endfilter %}
+        # ---- the authentik part ----
+        try:
+            challenges = None
+            try:
+                # Everything inside: any failure, an import included, holds the email back (below) before the guard
+                # logs it. The list of methods comes first, so that there is always something to hold back.
+                plan = request.context.get("flow_plan")
+                challenges = plan.context.get(WF_CHALLENGES) if plan is not None else None
+                wf_restore(challenges)
+                from datetime import timedelta
+                from django.db import connections, transaction
+                from django.utils import timezone
+                from authentik.events.models import Event
+                from authentik.stages.authenticator_email.models import EmailDevice
+                from authentik.stages.authenticator_validate.challenge import DeviceChallenge
+                user, http = request.user, request.http_request
+                if http is None or user is None or not getattr(user, "pk", None):
+                    return True
+                # The request as the code step reads it: the same parsed request.data (never the raw body). If it can't
+                # be parsed, authentik's step can't read it either and sends nothing (REST framework keeps no data after
+                # a failed parse, or fails the request): nothing is counted.
+                try:
+                    data = http.data
+                except Exception:
+                    wf_hold(challenges)
+                    return True
+                # The choice of method as authentik's own serializer for it validates it (the step sends only for one it
+                # accepts); it has no side effects.
+                chosen = None
+                raw = data.get("selected_challenge") if isinstance(data, dict) else None
+                if isinstance(raw, dict):
+                    checked = DeviceChallenge(data=raw)
+                    if checked.is_valid():
+                        chosen = dict(checked.validated_data)
+                if not wf_send_request(http.method, data, chosen, wf_email_uids(challenges)):
+                    return True
+                # Counted per account and per mailbox (two accounts may share an address).
+                address = EmailDevice.objects.using("default").filter(pk=int(chosen["device_uid"]), user=user).values_list(
+                    "email", flat=True).first()
+                if address is None:
+                    # The method has gone since the page opened (a reset, a new address): authentik has nothing to send.
+                    wf_hold(challenges)
+                    return True
+                box = wf_mailbox_key(address)
+                with transaction.atomic(using="default"):
+                    with connections["default"].cursor() as cursor:
+                        # Never wait long: a lock or query that times out fails closed (the email is held back, below).
+                        cursor.execute("SET LOCAL lock_timeout = '5s'")
+                        cursor.execute("SET LOCAL statement_timeout = '10s'")
+                        # Always the account's lock first, then the mailbox's: no two requests wait on each other in a ring.
+                        cursor.execute("SELECT pg_advisory_xact_lock(%s, %s)", [WF_LOCK, int(user.pk)])
+                        if box is not None:
+                            cursor.execute("SELECT pg_advisory_xact_lock(%s, %s)", [WF_LOCK_MAILBOX, box[1]])
+                    # The time once the locks are held, so a code allowed while this request waited is in the past.
+                    now = timezone.now()
+                    # Expired events too: authentik hides events past their retention, which an administrator can shorten.
+                    events = Event.objects.db_manager("default").including_expired().filter(
+                        created__gte=now - timedelta(seconds=WF_LOOKBACK))
+                    mine = events.filter(context__workforce_user=user.pk)
+                    histories = [[t.timestamp() for t in mine.filter(action="custom_" + WF_SENT).values_list(
+                        "created", flat=True)]]
+                    if box is not None:
+                        histories.append([t.timestamp() for t in events.filter(
+                            action="custom_" + WF_SENT, context__workforce_mailbox=box[0]).values_list("created", flat=True)])
+                    decision = wf_decide_all(histories, now.timestamp())
+                    record = None
+                    if decision["sent"]:
+                        record = Event.new(WF_SENT, app="workforce", workforce_user=user.pk,
+                                           workforce_mailbox=box[0] if box else "", left=decision["left"])
+                    elif not mine.filter(action="custom_" + WF_REFUSED,
+                                         created__gte=now - timedelta(seconds=WF_GAP)).exists():
+                        record = Event.new(WF_REFUSED, app="workforce", workforce_user=user.pk,
+                                           workforce_mailbox=box[0] if box else "",
+                                           reason=decision["reason"], retry_at=int(decision["retry_at"]))
+                    if record is not None:
+                        # Kept at least as long as the limit looks back, whatever the event retention is.
+                        keep = now + timedelta(seconds=WF_KEEP)
+                        if record.expires is None or record.expires < keep:
+                            record.expires = keep
+                        record.from_http(http, user=user)
+                if not decision["sent"]:
+                    wf_hold(challenges)
+                wf_note(challenges, decision, now.timestamp())
+                return True
+            except Exception:
+                wf_hold(challenges)
+                wf_note(challenges, {"sent": False, "reason": "error", "retry_at": 0, "left": 0}, 0)
+                raise
+        except Exception as wf_error:
+            try:
+                ak_logger.warning("workforce: an error in a sign-in policy, so it refuses", policy="workforce-code-email-limit",
+                                  error=type(wf_error).__name__)
+            except Exception:
+                pass
+            return True
+  - model: authentik_policies.policybinding
+    identifiers: { target: !KeyOf wf-code-step-binding, policy: !KeyOf wf-code-email-limit }
+    attrs: { order: 2, enabled: true, failure_result: true }
 
   # Second security review (finding 6): the lock is checked on every password sent, not once per sign-in (see
   # wf-password-binding below), so a wrong password may be tried again on the same page, as authentik's default
@@ -1271,11 +1475,18 @@ entries:
       authentication: require_authenticated
       layout: stacked
   - model: authentik_flows.flowstagebinding
+    id: wf-confirm-by-email-binding
     identifiers: { target: !KeyOf wf-authenticator-app-flow, stage: !KeyOf wf-confirm-by-email }
-    attrs: { order: 10 }
+    # Issue 347: its email code counts towards the same limit as the sign-in's, checked on every request.
+    attrs: { order: 10, evaluate_on_plan: false, re_evaluate_policies: true }
+  - model: authentik_policies.policybinding
+    identifiers: { target: !KeyOf wf-confirm-by-email-binding, policy: !KeyOf wf-code-email-limit }
+    attrs: { order: 0, enabled: true, failure_result: true }
+  # The app's QR code, only once the email code was checked (workforce-code-checked, below).
   - model: authentik_flows.flowstagebinding
+    id: wf-app-qr-code-binding
     identifiers: { target: !KeyOf wf-authenticator-app-flow, stage: !KeyOf wf-authenticator-app }
-    attrs: { order: 20 }
+    attrs: { order: 20, evaluate_on_plan: false, re_evaluate_policies: true, policy_engine_mode: all }
 
   # ADR-0039 review: only the page above (an email code first) can add an authenticator app. authentik's own
   # set-up pages (an app, recovery codes, a security key) would let any signed-in session add one with no code,
@@ -1747,6 +1958,106 @@ entries:
   - model: authentik_policies.policybinding
     identifiers: { target: !KeyOf wf-login-binding, policy: !KeyOf wf-password-unchanged }
     attrs: { order: 1, enabled: true, failure_result: false }
+
+  # Issue 347 (the owner: refusing another email never skips or weakens the second step): the code step has
+  # policies of ours bound to it, and authentik skips a step whose policies fail, which an error of its own around one
+  # counts as. So nothing goes past it without a code checked in this sign-in, decided by what happened (authentik
+  # records the method whose code was right, auth_method_args.mfa_devices in the flow plan), not by any policy's answer.
+  # As with the password (issue 474, above), it is asked twice, in opposite words, so that an error can't let anyone by:
+  # - 32, workforce-no-code-checked: a deny stage, with words, right after the code step and its wait (31).
+  # - 100, the login step's own binding: workforce-code-checked, a yes only when a code was checked. Any error skips the
+  #   login and nobody is signed in. Until it says yes it takes the plan's note of a completed sign-in away, so that
+  #   workforce-password-unchanged (order 1, evaluated after it) records none for a sign-in this refuses.
+  # The emergency administrator without an authenticator app is the one account with no code step (ADR-0039 §5).
+  # The same two guard the authenticator-app page: 15, after its email code, and the app's QR code step (20).
+  - model: authentik_policies_expression.expressionpolicy
+    id: wf-no-code-checked
+    identifiers: { name: workforce-no-code-checked }
+    attrs:
+      name: workforce-no-code-checked
+      expression: |
+        # ---- the authentik part ----
+        try:
+            from authentik.stages.authenticator_totp.models import TOTPDevice
+            plan = request.context.get("flow_plan")
+            if plan is None:
+                return True
+            if (plan.context.get("auth_method_args") or {}).get("mfa_devices"):
+                return False
+            user = request.user
+            if (getattr(user, "pk", None) and user.username == "admin" and getattr(user, "type", "") == "internal"
+                    and not user.is_superuser and not ak_is_group_member(user, name="authentik Admins")):
+                return TOTPDevice.objects.filter(user=user, confirmed=True).exists()
+            return True
+        except Exception as wf_error:
+            try:
+                ak_logger.warning("workforce: an error in a sign-in policy, so it refuses", policy="workforce-no-code-checked",
+                                  error=type(wf_error).__name__)
+            except Exception:
+                pass
+            return True
+  - model: authentik_stages_deny.denystage
+    id: wf-no-code-checked-stage
+    identifiers: { name: workforce-no-code-checked }
+    attrs:
+      name: workforce-no-code-checked
+      deny_message: >-
+        We couldn’t check your sign-in code. Please sign in again.
+  - model: authentik_flows.flowstagebinding
+    id: wf-no-code-checked-binding
+    identifiers:
+      target: !Find [authentik_flows.flow, [slug, default-authentication-flow]]
+      stage: !KeyOf wf-no-code-checked-stage
+    attrs:
+      order: 32
+      evaluate_on_plan: false
+      re_evaluate_policies: true
+  - model: authentik_policies.policybinding
+    identifiers: { target: !KeyOf wf-no-code-checked-binding, policy: !KeyOf wf-no-code-checked }
+    attrs: { order: 0, enabled: true, failure_result: true }
+  # The authenticator-app page: between its email code (10) and the app's QR code (20).
+  - model: authentik_flows.flowstagebinding
+    id: wf-app-no-code-checked-binding
+    identifiers: { target: !KeyOf wf-authenticator-app-flow, stage: !KeyOf wf-no-code-checked-stage }
+    attrs: { order: 15, evaluate_on_plan: false, re_evaluate_policies: true }
+  - model: authentik_policies.policybinding
+    identifiers: { target: !KeyOf wf-app-no-code-checked-binding, policy: !KeyOf wf-no-code-checked }
+    attrs: { order: 0, enabled: true, failure_result: true }
+  - model: authentik_policies_expression.expressionpolicy
+    id: wf-code-checked
+    identifiers: { name: workforce-code-checked }
+    attrs:
+      name: workforce-code-checked
+      expression: |
+        # ---- the authentik part ----
+        try:
+            from authentik.stages.authenticator_totp.models import TOTPDevice
+            plan = request.context.get("flow_plan")
+            if plan is None:
+                return False
+            note = plan.context.pop("wf_signed_in", None)   # WF_PLAN_SIGNED (code-tries.py): put back with a yes only
+            checked = bool((plan.context.get("auth_method_args") or {}).get("mfa_devices"))
+            user = request.user
+            if (not checked and getattr(user, "pk", None) and user.username == "admin"
+                    and getattr(user, "type", "") == "internal" and not user.is_superuser
+                    and not ak_is_group_member(user, name="authentik Admins")):
+                checked = not TOTPDevice.objects.filter(user=user, confirmed=True).exists()
+            if checked and note is not None:
+                plan.context["wf_signed_in"] = note
+            return checked
+        except Exception as wf_error:
+            try:
+                ak_logger.warning("workforce: an error in a sign-in policy, so it refuses", policy="workforce-code-checked",
+                                  error=type(wf_error).__name__)
+            except Exception:
+                pass
+            return False
+  - model: authentik_policies.policybinding
+    identifiers: { target: !KeyOf wf-login-binding, policy: !KeyOf wf-code-checked }
+    attrs: { order: 0, enabled: true, failure_result: false }
+  - model: authentik_policies.policybinding
+    identifiers: { target: !KeyOf wf-app-qr-code-binding, policy: !KeyOf wf-code-checked }
+    attrs: { order: 0, enabled: true, failure_result: false }
 
   # Second security review (finding 1): authentik's first-run page (initial-setup) sets akadmin's password with no
   # code. The flow itself is closed, as authentik closes it after its own setup: only a superuser may run it, and

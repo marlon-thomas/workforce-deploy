@@ -7,10 +7,15 @@ authentik's custom-template folder (/templates) comes first, so this file is the
 unchanged when authentik is updated.
 
 What the button does is what authentik's own page does when someone chooses "code by email": authentik sends a new code
-(the old one stops working). On the first sign-in, when the email method is being set up, it sends the same code again.
-The page holds people to a new code a minute, three in all, then says to ask their manager to check their email
-address. authentik itself has no limit on new codes, so this is the page's limit, not the server's: Workforce's server
-health check watches for unusually many sign-in code emails (doctor.sh, "sign-in code emails").
+(the old one stops working). (authentik's own email set-up step, which sends the same code again, is no longer reached
+at sign-in since issue 347; the page still handles it.)
+
+Issue 347: the sign-in server itself limits code emails (the blueprint's workforce-code-email-limit): one a minute, the
+first and 5 new ones in any 15 minutes, then 15 minutes' wait, per person, however they are asked for. It holds a
+refused one back and says why in its reply (the email method's challenge, "workforce": sent, reason, retry_at, now).
+This page only makes that easy to follow: the button waits a minute between codes and stops after 5, and the page
+reads the server's replies (also to authentik's own request when the code page opens) to say when the next code can
+be asked for. The page's own count is a convenience; the server's decides.
 
 No personal data: the script reads nothing but the page's own state and sends nothing but the request authentik's page
 would send. Words are plain text (textContent), never HTML.
@@ -20,9 +25,9 @@ would send. Words are plain text (textContent), never HTML.
 <script data-id="workforce-new-code">
 (function () {
   "use strict";
-  var FIRST_WAIT = 30;          // seconds after the code page appears: the first code is still on its way
-  var WAIT = 60;                // seconds between new codes
-  var MOST = 3;                 // new codes; then ask the manager to check the email address
+  var FIRST_WAIT = 60;          // seconds after the code page appears: the server sends one code a minute
+  var WAIT = 60;                // seconds between new codes (the server's limit)
+  var MOST = 5;                 // new codes (the server's limit in 15 minutes); then ask the manager to check the address
   var CODE_LIFE = 10 * 60;      // seconds a code works for (the blueprint's token_expiry)
   var FORGET = 30 * 60;         // seconds after which a fresh visit starts the count again
 
@@ -75,6 +80,48 @@ would send. Words are plain text (textContent), never HTML.
     try { window.sessionStorage.setItem(storeKey(p), JSON.stringify(s)); } catch (e) { /* private window: the count is this page's */ }
   }
 
+  // The server's word on the latest code email (issue 347), from its reply: { sent, reason, until (this browser's
+  // clock, ms), left }. It is read from every reply to the sign-in page's requests, so a code refused when the page
+  // opened (authentik's own request) is explained too. Reading only: the reply goes on to authentik untouched.
+  var hint = null;
+  function learn(j) {
+    try {
+      var list = (j && (j.device_challenges || j.deviceChallenges)) || [];
+      for (var i = 0; i < list.length; i++) {
+        var c = list[i] || {};
+        var n = c.challenge && c.challenge.workforce;
+        if ((c.device_class || c.deviceClass) === "email" && n && typeof n.retry_at === "number") {
+          var until = n.reason === "error" ? Date.now() + WAIT * 1000
+                                           : Date.now() + Math.max(0, n.retry_at - (n.now || n.retry_at)) * 1000;
+          hint = { sent: !!n.sent, reason: String(n.reason || ""), until: until, left: n.left | 0 };
+          return;
+        }
+      }
+    } catch (e) { /* never in authentik's way */ }
+  }
+  (function watch() {
+    var real = window.fetch;
+    if (typeof real !== "function") return;
+    window.fetch = function (input, init) {
+      var reply = real.apply(this, arguments);
+      try {
+        var url = typeof input === "string" ? input : (input && input.url) || "";
+        var method = (init && init.method) || (input && input.method) || "GET";
+        if (url.indexOf("/api/v3/flows/executor/") !== -1 && String(method).toUpperCase() === "POST") {
+          reply.then(function (r) {
+            try { r.clone().json().then(function (j) { learn(j); tick(); }, function () {}); } catch (e) { /* ignore */ }
+          }, function () {});
+        }
+      } catch (e) { /* ignore */ }
+      return reply;
+    };
+  })();
+
+  function clock(ms) {
+    try { return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); }
+    catch (e) { return ""; }
+  }
+
   function csrf() {
     var m = document.cookie.match(/(?:^|;\s*)authentik_csrf=([^;]+)/);
     return m ? decodeURIComponent(m[1]) : "";
@@ -96,6 +143,7 @@ would send. Words are plain text (textContent), never HTML.
       if (!r.ok) throw new Error("status " + r.status);
       return r.json();
     }).then(function (j) {
+      learn(j);
       var errors = (j && j.response_errors) || {};
       if (errors.selected_challenge || errors.email || errors.code) throw new Error("refused");
       return j;
@@ -106,6 +154,12 @@ would send. Words are plain text (textContent), never HTML.
     var next = new URLSearchParams(window.location.search).get("next") || "/";
     if (!/^\/(?!\/)/.test(next)) next = "/";
     return "/flows/-/cancel/?next=" + encodeURIComponent(next);
+  }
+
+  // "hidden" alone isn't enough: the sign-in page's own button style (display) wins over it.
+  function hide(el, yes) {
+    el.hidden = yes;
+    el.style.display = yes ? "none" : "";
   }
 
   function block(p) {
@@ -127,7 +181,7 @@ would send. Words are plain text (textContent), never HTML.
     var link = document.createElement("a");
     link.className = "pf-c-button pf-m-secondary pf-m-block wf-new-code__again";
     link.textContent = "Start signing in again";
-    link.hidden = true;
+    hide(link, true);
     var status = document.createElement("p");
     status.className = "wf-new-code__status";
     status.setAttribute("role", "status");
@@ -167,24 +221,44 @@ would send. Words are plain text (textContent), never HTML.
     var link = b.querySelector(".wf-new-code__again");
     var status = b.querySelector(".wf-new-code__status");
     var text;
+    if (hint && hint.reason === "cooldown" && now >= hint.until) {
+      // The server's wait is over: it will send codes again, so the page starts its count again.
+      hint = null;
+      s = { first: now - FIRST_WAIT * 1000, last: now - WAIT * 1000, count: 0 };
+      save(p, s);
+    }
+    var h = hint && now < hint.until ? hint : null;
     if (p.kind === "setup" && now - s.first > (CODE_LIFE - 30) * 1000) {
       // The set-up resends its first code, which stops working after 10 minutes: only a fresh start gives a new one.
-      button.hidden = true;
-      link.hidden = false;
+      hide(button, true);
+      hide(link, false);
       link.href = again();
       text = "That code has run out. Start signing in again and we’ll send you a new one.";
-    } else if (s.count >= MOST) {
-      button.hidden = true;
-      link.hidden = true;
+    } else if (h && h.reason === "cooldown") {
+      // The server has sent as many codes as it will for now (issue 347).
+      hide(button, true);
+      hide(link, true);
+      text = (h.sent && s.count > 0 ? "We’ve sent a new code. Use the newest one. " : "")
+             + "We can’t send you any more codes for now. You can ask for another at " + clock(h.until)
+             + ". If none has arrived, ask your manager to check your email address on your staff record.";
+    } else if (s.count >= MOST && !h) {
+      hide(button, true);
+      hide(link, true);
       text = "We’ve sent you " + plural(MOST, "new code", "new codes") + ". If none has arrived, ask your manager to check your email address on your staff record.";
     } else {
-      button.hidden = false;
-      link.hidden = true;
+      hide(button, false);
+      hide(link, true);
       var wait = (s.count === 0 ? s.first + FIRST_WAIT * 1000 : s.last + WAIT * 1000) - now;
+      if (h && h.until - now > wait) wait = h.until - now;
       button.disabled = busy || wait > 0;
       var later = wait > 0 ? "You can ask for " + (s.count > 0 ? "another" : "a new code") + " in "
                              + plural(seconds(wait), "second", "seconds") + "." : "";
-      if (trouble) {
+      if (h && !h.sent && h.reason === "wait") {
+        // It may already have been used (a code works once), so never "use the newest one" here.
+        text = "A code was sent less than a minute ago. If it hasn’t arrived, or you’ve already used it, ask for a new one when the button is ready." + (later ? " " + later : "");
+      } else if (h && !h.sent && h.reason === "error") {
+        text = "We couldn’t send a new code just now. Try again in a minute, or start signing in again." + (later ? " " + later : "");
+      } else if (trouble) {
         text = trouble + (later ? " " + later : "");
       } else if (s.count > 0) {
         text = (p.kind === "code" ? "We’ve sent a new code (" + s.count + " of " + MOST + "). Use the newest one."
@@ -212,8 +286,9 @@ would send. Words are plain text (textContent), never HTML.
       s.last = Date.now();
       save(p, s);
     }, function () {
-      // Not counted as a code sent, but it still waits a minute before the next try.
-      trouble = "We couldn’t send a new code just now. Try again in a minute, or start signing in again.";
+      // Not counted as a code sent, but it still waits a minute before the next try. When the server said why
+      // (issue 347), the page says that instead.
+      trouble = hint && !hint.sent && Date.now() < hint.until ? "" : "We couldn’t send a new code just now. Try again in a minute, or start signing in again.";
       s.last = Date.now();
       if (s.count === 0) s.first = s.last - FIRST_WAIT * 1000 + WAIT * 1000;
       save(p, s);
