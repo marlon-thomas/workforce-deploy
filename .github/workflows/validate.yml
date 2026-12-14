@@ -50,6 +50,9 @@ jobs:
       # against a real registry with the pinned cosign. Neither is in ci-validate.sh, which needs no Docker.
       - name: The health watch's database role end to end (real PostgreSQL)
         run: ./bin/tests/health-db-role-e2e.sh
+      # Workforce issue 493: after an emergency reset of 'admin', its sessions in the app are ended by reset-admin.sh.
+      - name: The emergency admin reset ends its Workforce sessions, end to end (real PostgreSQL)
+        run: ./bin/tests/reset-admin-e2e.sh
       - name: Release signatures end to end (a local registry, the pinned cosign)
         run: ./bin/tests/verify-image-e2e.sh
       # Second review of the controller bundle (findings 2, 4 and 6): the sign-in policies that use authentik's own

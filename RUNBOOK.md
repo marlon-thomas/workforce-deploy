@@ -315,8 +315,10 @@ another network.
   reset by email again** on the overview.
 - **A host install without the controller:** `./bin/reset-admin.sh` (run it bare for the verification phrase, then
   `--confirm <phrase>`). The password goes to the sign-in server on stdin only and is written to no file: save it from
-  the screen. It doesn't end `admin`'s sessions inside Workforce itself (sign it out there). Lift the hold on
-  resets by email with `./bin/reset-admin.sh --allow-reset-mail` once the mailbox is safe again.
+  the screen. It also ends `admin`'s sessions inside Workforce, and says how many; if Workforce's database doesn't
+  answer it says so, still shows the password, and says what to do. If it says it isn't known that the hold is
+  enforced (the sign-in server was busy), wait 5 minutes and run the same command again. Lift the hold on resets by
+  email with `./bin/reset-admin.sh --allow-reset-mail` once the mailbox is safe again.
 
 ## 6a. Jobs from the app
 

@@ -74,7 +74,7 @@ WORK="$(mktemp -d)"
 NETS=("$P-front" "$P-back" "$P-data" "$P-untrusted")
 cleanup() {
   if [ "${E2E_KEEP:-}" = 1 ]; then echo "kept for debugging: $P-* (remove them by hand)"; return; fi
-  docker rm -f -v "$P-pg" "$P-server" "$P-worker" "$P-gateway" "$P-a" "$P-b" "$P-c" "$P-d" "$P-e" "$P-f" "$P-g" "$P-s" \
+  docker rm -f -v "$P-pg" "$P-server" "$P-worker" "$P-gateway" "$P-mail" "$P-a" "$P-b" "$P-c" "$P-d" "$P-e" "$P-f" "$P-g" "$P-s" \
     "$P-h" "$P-i" "$P-j" "$P-k" >/dev/null 2>&1 || true
   for n in "${NETS[@]}"; do docker network rm "$n" >/dev/null 2>&1 || true; done
   rm -rf "$WORK"
@@ -86,7 +86,7 @@ check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); else FAILN=$((FAILN+1)); pr
 has() { case "$2" in *"$3"*) PASS=$((PASS+1)) ;; *) FAILN=$((FAILN+1)); printf 'FAIL: %s: [%s] not in [%s]\n' "$1" "$3" "$2" ;; esac; }
 section() { echo "$(date +%T) section $1 (so far: ${PASS} passed, ${FAILN} failed)"; }
 die() { echo "authentik-lock-e2e: $*" >&2; docker logs --tail 40 "$P-server" 2>&1 | grep -v '"level": "debug"' | tail -20 >&2; exit 1; }
-j() { python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(eval(sys.argv[1], {"d": d}))' "$1"; }
+j() { python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(eval(sys.argv[1], {"d": d, "json": json}))' "$1"; }
 
 # ---- the blueprint, as the identity converge renders it (Ansible's Jinja), with a throwaway admin password
 ADMIN_PW="e2e-$(openssl rand -hex 12)"
@@ -127,7 +127,28 @@ AK_ENV=(-e TZ=Europe/London -e AUTHENTIK_POSTGRESQL__HOST=authentik-postgres -e 
   -e AUTHENTIK_POSTGRESQL__NAME=authentik -e AUTHENTIK_POSTGRESQL__PASSWORD="$PGPW" -e AUTHENTIK_SECRET_KEY="$SECRET"
   -e AUTHENTIK_ERROR_REPORTING__ENABLED=false -e AUTHENTIK_WEB__BASE_URL=https://auth.e2e.test
   -e AUTHENTIK_REPUTATION__EXPIRY=900 -e AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS="$TRUSTED"
+  -e SMTP_HOST=mail.e2e.test -e SMTP_PORT=2525 -e SMTP_FROM=workforce@example.org
   -e SIGN_IN_WORKPLACE_SOURCE_LIMIT=50 -e SIGN_IN_WORKPLACE_NETWORK_LIMIT=300 -e "CLIENT_ADDRESSES_CONFIRMED=203.0.113.64/28 2001:db8:100::/56")
+# The outgoing mail server: it answers, then refuses every recipient by name, so every email fails.
+cat > "$WORK/t/mail.py" <<'PY'
+import socketserver
+class Refuses(socketserver.StreamRequestHandler):
+    def handle(self):
+        say = lambda text: self.wfile.write((text + "\r\n").encode())
+        say("220 mail.e2e.test")
+        for line in self.rfile:
+            text = line.decode("utf-8", "replace").strip()
+            verb = text[:4].upper()
+            say("550 5.1.1 no such person here: " + text[8:] if verb == "RCPT" else "221 bye" if verb == "QUIT" else "250 ok")
+            if verb == "QUIT":
+                return
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = daemon_threads = True
+Server(("", 2525), Refuses).serve_forever()
+PY
+chmod a+r "$WORK/t/mail.py"
+docker run -d --name "$P-mail" --network "$P-data" --network-alias mail.e2e.test -v "$WORK/t:/t:ro" --entrypoint python \
+  "$AK_IMAGE" /t/mail.py >/dev/null || die "mail server"
 AK_VOL=(-v "$WORK/workforce-app.yaml:/blueprints/workforce-app.yaml:ro" -v "$REPO/authentik:/workforce:ro"
   -v "$REPO/branding:/branding:ro" -v "$REPO/branding/authentik-templates:/templates:ro")
 docker create --name "$P-server" --network "$P-data" --network-alias authentik-server --user 1000:1000 \
@@ -618,8 +639,11 @@ check "reset-admin.sh: every sign-in method removed, every session and token end
 # Final review of the controller bundle, findings 2 and 6: the sign-in server itself makes no reset link while the hold
 # is set (the recovery flow's policy), and the script finds that and says so.
 check "reset-admin.sh: finds the hold enforced by this sign-in server" "$(printf '%s\n' "$RESET_OUT" | grep -c '^mail hold: enforced$')" 1
-check "while held, no reset link for admin (the recovery flow refuses it)" \
-  "$(fc d "$IN" api POST "/api/v3/core/users/$ADMIN_PK/recovery/" "$TOKEN" '{}' | j 'd["status"]')" 400
+# (Its own words: with no recovery flow at all authentik answers 400 too, "No recovery flow set.".)
+link_admin() { fc d "$IN" api POST "/api/v3/core/users/$ADMIN_PK/recovery/" "$TOKEN" '{}' | j '"%s %s" % (d["status"], "a link" if "link" in d["body"] else " ".join([x for v in d["body"].values() for x in (v if isinstance(v, list) else [v])]))'; }
+REFUSED_LINK="400 Recovery flow not applicable to user"
+reset_tokens() { sql "select count(*) from authentik_core_token where user_id = $ADMIN_PK and identifier like '%-password-reset'"; }
+check "while held, no reset link for admin: the recovery flow refuses it, and no reset token is made" "$(link_admin)/$(reset_tokens)" "$REFUSED_LINK/0"
 check "reset-admin.sh: its recovery recorded" "$(sql "select count(*) from authentik_events_event where action = 'custom_workforce_admin_recovery' and (context->>'wf_removed')::jsonb <> '{}'")" 1
 check "reset-admin.sh --allow-reset-mail: the hold lifted" "$(reset_py "allow-mail
 $(uuid4)
@@ -628,11 +652,102 @@ check "reset-admin.sh --allow-reset-mail: again, nothing held" "$(reset_py "allo
 $(uuid4)
 ")" NOT_HELD
 check "reset-admin.sh --allow-reset-mail: admin's hold is gone" "$(admin_left)" "LEFT 0 0 0 False"
-check "and a reset link for admin can be made again" \
-  "$(fc d "$IN" api POST "/api/v3/core/users/$ADMIN_PK/recovery/" "$TOKEN" '{}' | j 'd["status"]')" 200
+check "and a reset link for admin can be made again" "$(link_admin)/$(reset_tokens)" "200 a link/1"
 check "reset-admin.sh: an unlock record is written for admin (contract R.7.4), by the server's clock" "$(sql "select count(*) from authentik_events_event where action = 'custom_workforce_password_unlock' and (context->>'wf_user_pk')::int = $ADMIN_PK and context->>'wf_at' like '20%Z'")" 1
 check "reset-admin.sh: no account carries the old unlock attribute" "$(sql "select count(*) from authentik_core_user where attributes->'workforce' ? 'password_unlocked_at'")" 0
 check "after reset-admin.sh, admin signs in from F" "$(fc f "$OUT" signin admin "$RESET_PW" | j 'd["result"]')" next
+# Workforce issue 495. The hold means "present and not null" to the sign-in server and to the script alike: {}, false
+# and "" refuse a link too, and --allow-reset-mail lifts them. (Set by hand here, so the cached answers are dropped by
+# hand as well; the script drops them itself.)
+forget_answers() { sql "delete from django_postgres_cache_cacheentry where cache_key like '%goauthentik.io/policies/%'" >/dev/null; }
+for value in '{}' 'False' '""'; do
+  akshell "
+from authentik.core.models import User
+u = User.objects.get(username='admin')
+u.attributes = dict(u.attributes or {}, workforce=dict((u.attributes or {}).get('workforce') or {}, recovery_mail_held=$value)); u.save()
+print('HELD')" >/dev/null; forget_answers
+  sql "delete from authentik_flows_flowtoken where token_ptr_id in (select token_uuid from authentik_core_token where user_id = $ADMIN_PK and identifier like '%-password-reset'); delete from authentik_core_token where user_id = $ADMIN_PK and identifier like '%-password-reset'" >/dev/null
+  check "a hold of $value: no reset link, no token" "$(link_admin)/$(reset_tokens)" "$REFUSED_LINK/0"
+  check "a hold of $value: reset-admin.sh --allow-reset-mail lifts it" "$(reset_py "allow-mail
+$(uuid4)
+")" OK
+  check "a hold of $value, lifted: a link is made" "$(link_admin)/$(reset_tokens)" "200 a link/1"
+done
+# The script itself from here, start to end: a docker on PATH sends its `docker compose exec` to this test's containers
+# (Workforce's database is an empty one: bin/tests/reset-admin-e2e.sh has the real thing).
+mkdir -p "$WORK/app/bin/lib" "$WORK/shim"
+cp "$REPO/bin/reset-admin.sh" "$WORK/app/bin/"
+cp "$REPO/bin/lib/common.sh" "$REPO/bin/lib/admin-app-sessions.sql" "$WORK/app/bin/lib/"
+printf 'AUTH_HOSTNAME=auth.e2e.test\nOIDC_ISSUER=https://auth.e2e.test/application/o/workforce/\nDB_NAME=postgres\nDB_USER=authentik\nAK_DB_NAME=authentik\nAK_DB_USER=authentik\n' > "$WORK/app/.env"
+cat > "$WORK/shim/docker" <<SH
+#!/usr/bin/env bash
+export DOCKER_HOST="\$REAL_DOCKER_HOST"; [ -n "\$DOCKER_HOST" ] || unset DOCKER_HOST
+case "\$*" in
+  "compose exec -T -w / authentik-server "*) shift 6; exec "$(command -v docker)" exec -i -w / "$P-server" "\$@" ;;
+  "compose exec -T authentik-postgres "*|"compose exec -T postgres "*) shift 4; exec "$(command -v docker)" exec -i "$P-pg" "\$@" ;;
+esac
+echo "unexpected: docker \$*" >&2; exit 9
+SH
+chmod +x "$WORK/shim/docker"
+reset_script() { # reset_script: ./bin/reset-admin.sh --confirm …; its output in $WORK/reset.out, its password in RESET_PW
+  REAL_DOCKER_HOST="${DOCKER_HOST:-}" DOCKER_HOST=tcp://shim.invalid:1 PATH="$WORK/shim:$PATH" \
+    bash "$WORK/app/bin/reset-admin.sh" --confirm care-angels-e2e495 > "$WORK/reset.out" 2>&1 </dev/null
+  RESET_RC=$?
+  RESET_PW="$(awk '/^The administrator password is now:$/ {on=1; next} on && NF {print $1; exit}' "$WORK/reset.out")"
+}
+said() { tr '\n' ' ' < "$WORK/reset.out"; }
+# A row of admin's cached answers held by someone else, as authentik's worker holds them for minutes while it applies a
+# blueprint: the script must finish all the same, show the new password and say that the hold isn't known to be
+# enforced. It is right to: an answer cached before the hold still lets a link through.
+check "495: admin has a cached answer about reset links" "$([ "$(sql "select count(*) from django_postgres_cache_cacheentry where cache_key like '%goauthentik.io/policies/%#$ADMIN_PK'")" -ge 1 ] && echo yes)" yes
+docker exec "$P-pg" psql -X -q -U authentik -d authentik -c "begin; select cache_key from django_postgres_cache_cacheentry where cache_key like '%goauthentik.io/policies/%#$ADMIN_PK' for update; select pg_sleep(600); rollback" >/dev/null 2>&1 &
+HOLDER=$!
+for _ in $(seq 100); do [ "$(sql "select count(*) from pg_stat_activity where query like '%pg_sleep(600)%' and wait_event = 'PgSleep'")" = 1 ] && break; sleep 0.2; done
+T0=$(date +%s); reset_script; T=$(( $(date +%s) - T0 ))
+echo "     495: with the cached answers' rows held, reset-admin.sh took ${T} s"
+check "495: the rows still held when it finished" "$(sql "select count(*) from pg_stat_activity where query like '%pg_sleep(600)%' and wait_event = 'PgSleep'")" 1
+check "495: it finished: exit 0, a new password shown" "$RESET_RC/${#RESET_PW}" 0/24
+has "495: it says the hold isn't known to be enforced" "$(said)" "it isn't known that the sign-in server enforces that yet"
+has "495: and that Workforce has nothing to end (no database of its own here)" "$(said)" "no database of its own yet"
+check "495: its password is admin's" "$(fc f "$OUT" signin admin "$RESET_PW" | j 'd["result"]')" next
+check "495: (an answer cached before the hold does still let a link through)" "$(link_admin)/$(reset_tokens)" "200 a link/1"
+check "495: --allow-reset-mail then finishes too, and says the answers are kept" \
+  "$(printf 'allow-mail\n%s\n' "$(uuid4)" | docker exec -i -w / "$P-server" python -c "$(cat "$WORK/reset-admin.py")" 2>&1 | grep -v '^{' | paste -sd' ' -)" "cache: kept OK"
+sql "select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(600)%' and pid <> pg_backend_pid()" >/dev/null
+wait "$HOLDER" 2>/dev/null
+# Run again, as it says: the link made meanwhile is ended and the hold is enforced.
+reset_script
+check "495: run again once they can be cleared: exit 0, a new password shown" "$RESET_RC/${#RESET_PW}" 0/24
+has "495: the hold is enforced" "$(said)" "are held: the sign-in server makes no reset link"
+check "495: the link made meanwhile is gone, and no other is made" "$(reset_tokens)/$(link_admin)/$(reset_tokens)" "0/$REFUSED_LINK/0"
+# Another policy on the recovery flow that passes doesn't let a link through: the flow needs every one to pass. The
+# control: with "any" it would, and the script then says the hold isn't enforced.
+recovery_flow() { # recovery_flow <all|any> <with|without>: the flow's engine mode, and a second policy that always passes
+  akshell "
+from authentik.brands.models import Brand
+from authentik.policies.expression.models import ExpressionPolicy
+from authentik.policies.models import PolicyBinding
+f = Brand.objects.get(default=True).flow_recovery
+p, _ = ExpressionPolicy.objects.get_or_create(name='e2e-always', defaults={'expression': 'return True'})
+PolicyBinding.objects.filter(target__pbm_uuid=f.pbm_uuid, policy=p).delete()
+if '$2' == 'with':
+    PolicyBinding.objects.create(target_id=f.pbm_uuid, policy=p, order=-1)
+else:
+    p.delete()
+f.policy_engine_mode = '$1'; f.save()
+print('FLOW')" | grep -c '^FLOW$'; forget_answers; }
+check "495: a second policy, which always passes, on the recovery flow" "$(recovery_flow all with)" 1
+check "495: still no link" "$(link_admin)/$(reset_tokens)" "$REFUSED_LINK/0"
+check "495: the control: were one passing policy enough" "$(recovery_flow any with)" 1
+check "495: a link would be made" "$(link_admin)/$(reset_tokens)" "200 a link/1"
+reset_script
+has "495: and the script says that the hold isn't enforced" "$(said)" "set-up doesn't enforce that itself"
+check "495: the recovery flow as it was" "$(recovery_flow all without)" 1
+check "495: no link" "$(link_admin)/$(reset_tokens)" "$REFUSED_LINK/0"
+check "495: the hold lifted" "$(reset_py "allow-mail
+$(uuid4)
+")" OK
+check "495: a link is made" "$(link_admin)/$(reset_tokens)" "200 a link/1"
 
 
 section 10

@@ -24,9 +24,11 @@
 #     the controller bundle, findings 2 and 6); the script checks that the installed set-up does, and says so if it
 #     doesn't (an older set-up: then only a Workforce version that checks the hold would);
 #   - a record of this recovery (custom_workforce_admin_recovery).
-# After the commit it looks three more times, a second apart, and ends anything a request already under way added.
-# Unlike the controller it doesn't end admin's sessions inside Workforce itself (the application's own database):
-# sign admin out there, or let them expire (Workforce issue 493).
+# After the commit it looks three more times, a second apart, and ends anything a request already under way added. That
+# part never waits for long (Workforce issue 495): whatever happens in it, the new password is shown, and the hold is
+# only called enforced when that is known.
+# Then it ends admin's sessions inside Workforce itself, in the application's own database (Workforce issue 493;
+# bin/lib/admin-app-sessions.sql, as the controller's recovery does), and says how many, or that it couldn't.
 #
 #   ./bin/reset-admin.sh                          prints a verification phrase
 #   ./bin/reset-admin.sh --confirm <phrase>       the recovery
@@ -46,14 +48,19 @@ use_docker_socket
 # The program run inside authentik-server (`python -c`, the image's python as its PATH finds it: a fixed path broke
 # when authentik moved its venv, second review of the controller bundle, finding 2). Its first line on stdin says what
 # to do: "reset" (then the password and this recovery's id) or "allow-mail" (then a request id). It prints its counts
-# (and, after a reset, "mail hold: enforced", "not enforced" or "unknown"), then one last line: OK, NOT_HELD, NONE,
-# REFUSED, FAILED <kind of error> (nothing changed) or UNSURE (the time limit struck while committing). Never the
-# password.
+# (and, after a reset, "mail hold: enforced", "not enforced" or "unknown"; in both, "cache: kept" when authentik's cached
+# answers about reset links couldn't be cleared), then one last line: OK, NOT_HELD, NONE, REFUSED, FAILED <kind of
+# error> (nothing changed) or UNSURE (the time limit struck while committing). Never the password.
 # bin/tests/authentik-lock-e2e.sh runs it on the pinned authentik, with a real database.
 RESET_PY="$(cat <<'PYEOF'
 import os, signal, sys, time
+
+class TookTooLong(BaseException):
+    """The program's time limit. Not an Exception, so no "except Exception" on its way (held()'s decoding, a broad
+    except in authentik's own code) can swallow it and let a transaction run on with no limit."""
+
 def late(*_):
-    raise RuntimeError("took too long")
+    raise TookTooLong("took too long")
 signal.signal(signal.SIGALRM, late)
 signal.alarm(60)
 sys.path.insert(0, "/authentik")
@@ -176,6 +183,23 @@ def forget_recovery_answers():
     for b in PolicyBinding.objects.filter(Q(target__pbm_uuid__in=targets) | Q(policy__name="workforce-recovery-staff-only")):
         cache.delete_many(cache.keys(f"{CACHE_PREFIX}{b.policy_binding_uuid.hex}_*") or [])
 
+def forgotten():
+    """Whether that worked."""
+    try:
+        forget_recovery_answers()
+        return True
+    except Exception:
+        return False
+
+def bounded_after():
+    """The sign-in server's bounds on what comes after the commit (Workforce issue 495; as the controller's recovery). The
+    cached answers are rows authentik's worker may hold for minutes while it applies a blueprint: a lock is waited for at
+    most 5 seconds and a statement runs for at most 10; past either, that statement alone fails. For the session (a plain
+    SET), which ends with this program; called only once its transaction has ended."""
+    with connection.cursor() as cursor:
+        cursor.execute("SET lock_timeout = '5s'")
+        cursor.execute("SET statement_timeout = '10s'")
+
 def mail_held(wf):
     """Whether this workforce attributes value holds resets by email: as the recovery flow's policy reads it (present
     and not null; review of 497af97, finding 2)."""
@@ -225,30 +249,41 @@ try:
             # Everything is written: from here the COMMIT runs. If the time limit strikes now nobody can say whether
             # it committed, so the answer is UNSURE, never FAILED.
             committing = True
-        signal.alarm(0)
-        try:
-            forget_recovery_answers()
-            forgot = True
-        except Exception:
-            forgot = False
+        # Committed: from here the last line is OK whatever happens, so that the new password is shown. Every statement
+        # is bounded (bounded_after()), and the whole part has 45 seconds.
+        signal.alarm(45)
         print("removed sign-in methods: " + said(removed))
         print("ended: " + said(ended))
+        forgot, enforces, found, missed = False, None, {}, None
         try:
-            found = {}
-            for look in range(3):
-                time.sleep(1)
-                # A request under way at the commit may have cached the old answer since.
-                forget_recovery_answers()
-                for k, v in end_sign_ins(User.objects.get(pk=first.pk)).items():
-                    found[k] = found.get(k, 0) + v
-            print("ended after the change (requests already under way): " + said(found))
-            print("still there: " + said(sign_ins(User.objects.get(pk=first.pk))))
-        except Exception as e:
-            print("looking again after the change failed (%s): run this again to be sure" % type(e).__name__)
-        try:
-            print("mail hold: " + ("enforced" if forgot and mail_hold_enforced() else "not enforced"))
-        except Exception:
-            print("mail hold: unknown")
+            try:
+                bounded_after()
+                forgotten()
+                for look in range(3):
+                    time.sleep(1)
+                    # A request under way at the commit may have cached the old answer since: the last look decides.
+                    forgot = forgotten()
+                    try:
+                        for k, v in end_sign_ins(User.objects.get(pk=first.pk)).items():
+                            found[k] = found.get(k, 0) + v
+                        missed = None
+                    except Exception as e:
+                        missed = type(e).__name__
+                enforces = mail_hold_enforced()
+                print("ended after the change (requests already under way): " + said(found))
+                if missed is None:
+                    print("still there: " + said(sign_ins(User.objects.get(pk=first.pk))))
+            except (Exception, TookTooLong) as e:
+                missed = missed or type(e).__name__
+            finally:
+                signal.alarm(0)
+        except TookTooLong as e:
+            missed = missed or type(e).__name__     # it struck in the handler above; it strikes once
+        if missed is not None:
+            print("looking again after the change failed (%s): run this again to be sure" % missed)
+        if not forgot:
+            print("cache: kept")
+        print("mail hold: " + ("not enforced" if enforces is False else "enforced" if forgot and enforces else "unknown"))
         print("OK")
     elif mode == "allow-mail":
         rid = sys.stdin.readline().strip()
@@ -273,16 +308,26 @@ try:
                        wf_by="reset-admin.sh")
                 out = "OK"
             committing = True
-        signal.alarm(0)
-        if out == "OK":
+        # Committed (or nothing to do): the answer is printed whatever happens now, bounded as after a reset.
+        signal.alarm(45)
+        forgot = out != "OK"
+        try:
             try:
-                forget_recovery_answers()
-            except Exception:
-                print("cache: kept")
+                if not forgot:
+                    bounded_after()
+                    forgot = forgotten()
+            except (Exception, TookTooLong):
+                pass
+            finally:
+                signal.alarm(0)
+        except TookTooLong:
+            pass
+        if not forgot:
+            print("cache: kept")
         print(out)
     else:
         print("REFUSED")
-except Exception as e:
+except (Exception, TookTooLong) as e:
     # An error inside the transaction, before its commit, undid all of it. Only the kind of error is said, never its
     # text (which may quote values).
     print("UNSURE" if committing else "FAILED " + type(e).__name__)
@@ -293,6 +338,27 @@ run_py() { # run_py: RESET_PY in authentik-server, stdin passed through; its out
   docker compose exec -T -w / authentik-server python -c "$RESET_PY" 2>&1 | grep -v '^{'
 }
 uuid() { cat /proc/sys/kernel/random/uuid; }
+
+# end_app_sessions <this recovery's id>: admin's sessions inside Workforce ended, in the application's database (issue
+# 493; bin/lib/admin-app-sessions.sql, on stdin). Its login there is admin's address at the sign-in server, or the
+# recovery address. At most three tries, each bounded. Prints ENDED <n>, NO_ACCOUNT or NO_APP_SCHEMA; returns 1, with
+# nothing printed, when it couldn't be done. Nothing secret is passed: the database is asked inside its own container.
+end_app_sessions() {
+  local rid="$1" email other out try
+  other="$(printf '%s' "${ADMIN_RECOVERY_EMAIL:-}" | tr -d '[:space:]')"
+  for try in 1 2 3; do
+    [ "$try" = 1 ] || sleep 2
+    email="$(timeout 30 docker compose exec -T authentik-postgres psql -X -U "${AK_DB_USER:-${DB_USER}}" -d "${AK_DB_NAME:-authentik}" -tAc \
+      "select lower(email) from authentik_core_user where username = 'admin'" </dev/null 2>/dev/null | tr -d '[:space:]')" || email=""
+    [ -n "$email" ] || continue
+    out="$({ printf "SET lock_timeout = '5s';\nSET statement_timeout = '10s';\n"; cat bin/lib/admin-app-sessions.sql; } \
+      | timeout 30 docker compose exec -T postgres psql -X -q -U "${DB_USER}" -d "${DB_NAME}" -tA -v issuer="${OIDC_ISSUER}" \
+          -v subject="$email" -v subject2="${other:-$email}" -v recovery="$rid" 2>/dev/null \
+      | tr -d '\r' | grep -E '^(ENDED [0-9]+|NO_ACCOUNT|NO_APP_SCHEMA)$' | tail -n 1)" || out=""
+    if [ -n "$out" ]; then printf '%s\n' "$out"; return 0; fi
+  done
+  return 1
+}
 
 if [ "${1:-}" = "--allow-reset-mail" ]; then
   OUT="$(printf 'allow-mail\n%s\n' "$(uuid)" | run_py)" || true
@@ -335,39 +401,48 @@ case "$PHRASE" in
 esac
 
 NEW_PW="$(openssl rand -base64 18)"
+RID="$(uuid)"
 echo "Setting a new administrator password…"
 # printf is the shell's own: the password is in no process's arguments, only on the pipe to the container.
-OUT="$(printf 'reset\n%s\n%s\n' "$NEW_PW" "$(uuid)" | run_py)" || true
+OUT="$(printf 'reset\n%s\n%s\n' "$NEW_PW" "$RID" | run_py)" || true
 case "$(printf '%s\n' "$OUT" | tail -1)" in
   OK) : ;;
   UNSURE) echo "Reset unsure: it may or may not have been applied, and the password below isn't shown. Run it again."
           exit 1 ;;
+  "FAILED TookTooLong") echo "Reset failed: the sign-in server was too busy to make the change within a minute, as while its set-up is"
+     echo "being applied (after an install or an update). Nothing was changed. Wait five minutes and run this again."
+     exit 1 ;;
   *) echo "Reset failed ($(printf '%s\n' "$OUT" | tail -1)): nothing was changed. Send ./bin/doctor.sh output to support."
      exit 1 ;;
 esac
-printf '%s\n' "$OUT" | sed '$d' | grep -v '^mail hold: ' | sed 's/^/  /'
+printf '%s\n' "$OUT" | sed '$d' | grep -v '^mail hold: \|^cache: ' | sed 's/^/  /' || true
 if printf '%s\n' "$OUT" | grep -qx 'mail hold: enforced'; then
   HOLD="Password resets by email
 for 'admin' are held: the sign-in server makes no reset link for it until you run
 ./bin/reset-admin.sh --allow-reset-mail (do that once its email address is one
 only your organisation reads)."
-else
+elif printf '%s\n' "$OUT" | grep -qx 'mail hold: not enforced'; then
   HOLD="Password resets by email
 for 'admin' are recorded as held, BUT this sign-in server's set-up doesn't enforce
-that itself (it is older than this script, its recovery flow was changed, or it
-couldn't be checked; or its cached answers couldn't be cleared, which can let a
-link through for 5 minutes): whoever reads
-admin's recovery email address may still be sent a reset link. Bring the set-up
+that itself (it is older than this script, or its recovery flow was changed): whoever
+reads admin's recovery email address may still be sent a reset link. Bring the set-up
 up to date now (./bin/update.sh), and until then change admin's email address in
 Workforce to one only your organisation reads."
+else
+  HOLD="Password resets by email
+for 'admin' are recorded as held, BUT it isn't known that the sign-in server enforces
+that yet: it was busy, and its earlier answers about reset links couldn't be cleared or
+checked. They last 5 minutes at most. Until then whoever reads admin's recovery email
+address may still be sent a reset link, which would then work for a day. Wait 5 minutes,
+then run this same command again: it ends any such link, and sets another new password."
 fi
 
+# The password first: it is kept nowhere else, so nothing after this point can lose it.
 cat <<EOF
 
 Done. Every sign-in method on the account has been removed (add an authenticator
 app again from Workforce if you want one), its sessions and tokens at the sign-in
-server ended, and any pause after wrong passwords lifted. ${HOLD} Workforce's own
-sessions for 'admin' aren't ended by this: sign it out there.
+server ended, and any pause after wrong passwords lifted. ${HOLD}
 
 The administrator password is now:
 
@@ -375,4 +450,29 @@ The administrator password is now:
 
 Shown once and saved nowhere: store it in your password manager now. Sign in at
 https://${AUTH_HOSTNAME} (user: admin).
+
 EOF
+echo "Ending the sessions of 'admin' inside Workforce itself…"
+APP="$(end_app_sessions "$RID")" || APP=""
+case "$APP" in
+  "ENDED 0") echo "None was open: nobody is signed in to Workforce as 'admin'." ;;
+  "ENDED 1") echo "1 ended: whoever was using it is signed out at their next click." ;;
+  "ENDED "*) echo "${APP#ENDED } ended: whoever was using them is signed out at their next click." ;;
+  NO_APP_SCHEMA) echo "There are none: Workforce has no database of its own yet." ;;
+  NO_ACCOUNT)
+    cat <<EOF
+None was ended: no sign-in of the emergency administrator in Workforce has its address. That is right if 'admin'
+has never signed in to Workforce. If it has, someone may still be signed in there as 'admin': sign in to Workforce
+as 'admin' yourself, on a computer and on a phone (each ends the older session of its kind), and send
+./bin/doctor.sh output to support.
+EOF
+    ;;
+  *)
+    cat <<EOF
+THAT COULDN'T BE DONE (three tries): Workforce's database didn't answer. The password above is set all the same, but
+whoever is signed in to Workforce as 'admin' stays signed in there. Check that the database runs
+(docker compose ps postgres), then run this same command again (it sets another new password); or sign in to
+Workforce as 'admin' yourself, on a computer and on a phone: each ends the older session of its kind.
+EOF
+    ;;
+esac

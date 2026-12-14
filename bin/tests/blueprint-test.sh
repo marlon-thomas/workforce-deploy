@@ -449,7 +449,7 @@ check "the recovery flow's policy refuses a reset link while resets by email are
 check "reset-admin.sh looks for exactly that check on the recovery flow" \
   "$(grep -c "expression__contains='wf.get(\"recovery_mail_held\") is not None')" "$RESET")" 1
 check "and says the hold is in force only when it finds it" \
-  "$(grep -c "^  HOLD=\"Password resets by email$" "$RESET")/$(grep -c "grep -qx 'mail hold: enforced'" "$RESET")" 2/1
+  "$(grep -c "^  HOLD=\"Password resets by email$" "$RESET")/$(grep -c "grep -qx 'mail hold: enforced'" "$RESET")" 3/1
 # Live run and review of 497af97, finding 1: authentik keeps a policy's answer per account for up to 300 s and forgets
 # it when a policy or binding changes, never an account; so after the hold is set or lifted the script drops the cached
 # answers of the recovery flows' bindings, after the commit (and again while it looks for requests under way), and says
@@ -459,14 +459,18 @@ check "the recovery flow needs every binding to pass (finding 3)" \
   "$(awk '/id: wf-recovery-flow$/{on=1; next} on && /^  - /{exit} on && /^      policy_engine_mode: all$/{print "yes"; exit}' "$BP")" yes
 check "reset-admin.sh drops authentik's cached answers of the recovery bindings, as authentik's own signal does" \
   "$(grep -c 'cache.keys(f"{CACHE_PREFIX}{b.policy_binding_uuid.hex}_\*")' "$RESET")" 1
-check "after each commit and on each look for requests under way" \
-  "$(grep -c 'forget_recovery_answers()' "$RESET")" 4
+# Workforce issue 495: what comes after the commit waits for no lock for long (authentik's worker holds those cached rows
+# for minutes while it applies a blueprint), so the script never hangs once the password has changed; and the time limit
+# can't be swallowed by an "except Exception".
+check "after each commit and on each look for requests under way, every statement bounded" \
+  "$(grep -c '^ *\(forgot = \)\?forgotten()$' "$RESET")/$(grep -c '^ *bounded_after()$' "$RESET")/$(grep -c "\"SET lock_timeout = '5s'\"\|\"SET statement_timeout = '10s'\"" "$RESET")/$(grep -c '^ *signal.alarm(45)$' "$RESET")" 3/2/2/2
+check "and its time limit is no ordinary error" "$(grep -c '^class TookTooLong(BaseException):$' "$RESET")/$(grep -c 'raise TookTooLong(' "$RESET")" 1/1
 check "and says enforced only when that worked and the flow needs every binding to pass" \
-  "$(grep -c '"enforced" if forgot and mail_hold_enforced()' "$RESET")/$(grep -c 'f.policy_engine_mode == PolicyEngineMode.MODE_ALL' "$RESET")" 1/1
+  "$(grep -c '"not enforced" if enforces is False else "enforced" if forgot and enforces else "unknown"' "$RESET")/$(grep -c 'f.policy_engine_mode == PolicyEngineMode.MODE_ALL' "$RESET")" 1/1
 check "held means present and not null everywhere (finding 2)" \
   "$(grep -c 'if not wf.get("recovery_mail_held")\|wf.get("recovery_mail_held") or' "$RESET")/$(grep -c 'def mail_held(wf):' "$RESET")" 0/1
 check "the new password: on stdin only, never on disk, in the environment or on a command line (issue 487)" \
-  "$(grep -c 'secrets/\|WF_NEW_PW\| -e ' "$RESET")/$(grep -c "printf 'reset\\\\n%s\\\\n%s\\\\n' \"\$NEW_PW\" \"\$(uuid)\" | run_py" "$RESET")" 0/1
+  "$(grep -c 'secrets/\|WF_NEW_PW\| -e ' "$RESET")/$(grep -c "printf 'reset\\\\n%s\\\\n%s\\\\n' \"\$NEW_PW\" \"\$RID\" | run_py" "$RESET")" 0/1
 # Workforce issue 462 (contract R.8): the application's service account gets no event access, and loses any it had.
 INVITE="$REPO/ansible/roles/authentik/files/invite-service-account.py"
 check "invite-service-account.py grants no view_event" "$(python3 -I -c 'import re,sys; t=open(sys.argv[1]).read(); m=re.search(r"for perm in \((.*?)\):\n    assign\(perm\)", t, re.S); print(int("view_event" in m.group(1)) if m else "no list")' "$INVITE")" 0
