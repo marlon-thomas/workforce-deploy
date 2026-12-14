@@ -711,11 +711,11 @@ services:
       WORKFORCE_EVIDENCE_CLAMAV_PORT: "3310"
       WORKFORCE_REPORTS_GOTENBERG_URL: http://gotenberg:3000
       BRAND_DATA_DIR: /app/data/branding
-      # The app's name and logo for every organisation on this server (Workforce issue 332): set
-      # here by whoever runs the server, never in the app. BRAND_LOGO_FILE names a PNG or JPG in this
-      # bundle's branding/ folder (2 MB and 4096 pixels a side at most; SVG and WebP are refused).
-      # No such file = Workforce's own mark. Each organisation keeps its own name, colours and phone
-      # icon in Setup.
+      # The app's name and logo for an organisation that hasn't set its own in Setup -> Appearance
+      # (Workforce issue 628), and for everyone where one database holds several organisations. The
+      # sign-in page always says Workforce. BRAND_LOGO_FILE names a PNG or JPG in this bundle's
+      # branding/ folder (2 MB and 4096 pixels a side at most; SVG and WebP are refused). No such file
+      # = no logo: the top of the page shows the organisation's initials.
       BRAND_PRODUCT_NAME: ${BRAND_PRODUCT_NAME:-Workforce}
       BRAND_LOGO_PATH: /run/workforce-branding/${BRAND_LOGO_FILE:-logo.png}
       WORKFORCE_TLS_TRUSTSTORE: /app/api-truststore.jks
@@ -723,6 +723,9 @@ services:
       # Untrusted PDFs are read by the docreader, never in the api (Workforce ADR-0042). Without it the api reads
       # them in a worker inside its own container on a test server only, and refuses to start in production.
       WORKFORCE_DOCREADER_SOCKET: /run/pdf/docreader.sock
+      # The largest request the app takes, in bytes or as a size such as 2MB (Workforce issue 521); uploads have their
+      # own limit (10 MB a file), and the gateway takes 13 MB at most. Never passed on empty: the app wouldn't start.
+      WORKFORCE_MAX_BODY_BYTES: ${WORKFORCE_MAX_BODY_BYTES:-1048576}
       # Outbound email (#6): empty SMTP_HOST keeps the ledger in log-only mode.
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
@@ -1120,6 +1123,10 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
+      # That first server never answers on TCP, so on a slow disk a first set-up longer than a minute or so counted as
+      # unhealthy and stopped the install (Workforce issue 624): failures in the first two minutes don't count. No
+      # start_interval: Compose refuses it on Docker before 25, which --system-docker may meet.
+      start_period: 120s
 
   object-storage:
     image: ghcr.io/marlon-thomas/minio@sha256:00bce77b92af96d96f4ca79002904c7a35e338a0b6fd098dc0d47a312c8e125e  # tag: RELEASE.2024-10-13T13-34-11Z — rebuilt from source (ADR-0015). Digest-only, verified against registry by build digest-check
@@ -1419,6 +1426,10 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
+      # That first server never answers on TCP, so on a slow disk a first set-up longer than a minute or so counted as
+      # unhealthy and stopped the install (Workforce issue 624): failures in the first two minutes don't count. No
+      # start_interval: Compose refuses it on Docker before 25, which --system-docker may meet.
+      start_period: 120s
 
 secrets:
   db_password:

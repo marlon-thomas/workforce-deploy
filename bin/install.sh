@@ -511,6 +511,7 @@ INV
   WFV_sign_in_workplace_source_limit="${SIGN_IN_WORKPLACE_SOURCE_LIMIT:-}" \
   WFV_sign_in_workplace_network_limit="${SIGN_IN_WORKPLACE_NETWORK_LIMIT:-}" \
   WFV_ai_test_services="${AI_TEST_SERVICES:-false}" \
+  WFV_max_body_bytes="${WORKFORCE_MAX_BODY_BYTES:-}" \
   WFV_brand_product_name="${BRAND_PRODUCT_NAME:-Workforce}" \
   WFV_brand_logo_file="${BRAND_LOGO_FILE:-logo.png}" \
   WFV_ai_provider="${AI_PROVIDER:-}" \

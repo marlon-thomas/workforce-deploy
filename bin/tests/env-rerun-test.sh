@@ -51,6 +51,7 @@ PY
   render "$TMP/.env"
 ) || { echo "FAIL: the first render"; exit 1; }
 check "first install: the environment file's AI service reaches .env" "$(env_get AI_PROVIDER "$TMP/.env")" ANTHROPIC
+check "first install: the app's request limit is left to compose.yaml's default" "$(env_get WORKFORCE_MAX_BODY_BYTES "$TMP/.env")" ""
 check "first install: no staff email" "$(env_get MAIL_SERVER_URL "$TMP/.env")" ""
 check "first install: feedback is named after the environment" "$(env_get FEEDBACK_INSTALLATION "$TMP/.env")" ci
 
@@ -71,7 +72,8 @@ set_all FEEDBACK_INSTALLATION riverside FEEDBACK_GITHUB_REPO example-org/feedbac
   AI_PROVIDER OPENAI_COMPATIBLE AI_ENDPOINT http://ai-box.lan:8000/v1 AI_MODEL "'fictional model 7b'" AI_REGION uksouth \
   AI_LOCKED true AI_ALLOWED_PROVIDERS ANTHROPIC,OPENAI_COMPATIBLE AI_TRUSTED_ENDPOINTS 10.0.0.0/8,ai-box.lan \
   OPS_ALERT_EMAIL ops@elsewhere.example OPS_HEARTBEAT_URL "'https://ping.example/abc'" \
-  ADMIN_RECOVERY_EMAIL recovery@elsewhere.example WORKFORCE_SERVER_HEALTH_VISIBLE false SERVER_ACTIONS off
+  ADMIN_RECOVERY_EMAIL recovery@elsewhere.example WORKFORCE_SERVER_HEALTH_VISIBLE false SERVER_ACTIONS off \
+  WORKFORCE_MAX_BODY_BYTES 2MB
 
 # --- the installer runs again: the environment file, then .env (which wins), then its gateway fallbacks
 (
@@ -96,6 +98,7 @@ for k in $(keys "$TMP/.env"); do
 done
 check "staff email still on" "$(sourced "$TMP/again.env" MAIL_SERVER_URL)" http://mail:8080
 check "feedback still filed" "$(sourced "$TMP/again.env" FEEDBACK_GITHUB_APP_ID)" 12345
+check "the app's request limit survives" "$(sourced "$TMP/again.env" WORKFORCE_MAX_BODY_BYTES)" 2MB
 check "a model with spaces survives" "$(sourced "$TMP/again.env" AI_MODEL)" "fictional model 7b"
 
 # Second review of the controller bundle, findings 5 and 7: an old .env's SIGNIN_SMTP_STARTTLS=false with no sign-in

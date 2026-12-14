@@ -119,6 +119,51 @@ ENV
       bad "compose config: $label"
     fi
   done
+  # As compose resolves them, every profile on: both databases have time for a first set-up (Workforce issue 624), the
+  # app always gets a request limit it can read, and the development overlay publishes on this machine alone (issue 536).
+  if python3 -I - "$TMP/resolved.json" "$TMP/resolved-compose.dev.yaml.json" <<'PY'; then
+import json
+import sys
+
+base, dev = (json.load(open(p, encoding="utf-8"))["services"] for p in sys.argv[1:3])
+failed = False
+
+
+def bad(what):
+    global failed
+    failed = True
+    print("FAIL " + what)
+
+
+for name in ("postgres", "authentik-postgres"):
+    check = base[name].get("healthcheck", {})
+    if check.get("start_period") != "2m0s":
+        bad(f"{name}: the health check's start_period is {check.get('start_period')}, not 120s")
+    if "start_interval" in check:
+        bad(f"{name}: start_interval stops Compose on Docker before 25")
+limit = base["api"]["environment"].get("WORKFORCE_MAX_BODY_BYTES")
+if limit != "1048576":
+    bad(f"api: WORKFORCE_MAX_BODY_BYTES is {limit!r} when nothing sets it, not the app's own 1048576")
+
+
+def published(service):
+    return {(p.get("host_ip", ""), str(p.get("published")), p.get("target")) for p in service.get("ports", [])}
+
+
+opened = 0
+for name, service in dev.items():
+    for host, port, target in sorted(published(service) - published(base.get(name, {}))):
+        opened += 1
+        if host != "127.0.0.1":
+            bad(f"compose.dev.yaml: {name} publishes {port} on {host or 'every address'}, not on 127.0.0.1")
+if not opened:
+    bad("compose.dev.yaml publishes no port: this check has nothing to look at")
+sys.exit(1 if failed else 0)
+PY
+    echo "ok   databases' first set-up time, the app's request limit, development ports on 127.0.0.1 alone"
+  else
+    bad "a compose setting (above)"
+  fi
   # Workforce ADR-0042 and issue 333: the docreader's isolation and the api's /tmp and init, as compose resolves them.
   if docker compose --env-file "$TMP/ci.env" -f compose.yaml config --format json > "$TMP/compose.json" \
      && python3 -I bin/check-docreader.py "$TMP/compose.json"; then
