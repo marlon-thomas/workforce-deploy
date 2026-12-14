@@ -5,6 +5,7 @@
 import json
 import sys
 import threading
+import time
 import warnings
 from urllib.parse import quote
 
@@ -45,11 +46,18 @@ def outcome(r):
 
 
 def start(name, slug="default-authentication-flow"):
-    """A new sign-in up to the password step: (session, answer to the name)."""
-    s = session()
-    s.get(executor(slug), timeout=30)
-    r = s.post(executor(slug), json={"component": "ak-stage-identification", "uid_field": name}, timeout=30)
-    return s, outcome(r)
+    """A new sign-in up to the password step: (session, answer to the name). authentik replaces its server processes every
+    thousand requests or so, and a request in flight then can get an answer that isn't the sign-in page's: the name is
+    given again, from the start. No password has been typed by then, so nothing is counted twice."""
+    for _ in range(3):
+        s = session()
+        s.get(executor(slug), timeout=30)
+        r = s.post(executor(slug), json={"component": "ak-stage-identification", "uid_field": name}, timeout=30)
+        answer = outcome(r)
+        if answer.get("component"):
+            break
+        time.sleep(1)
+    return s, answer
 
 
 def password(s, pw, slug="default-authentication-flow"):
