@@ -24,6 +24,7 @@
 # never write two braces, or a brace and a percent or hash sign, side by side here.
 
 WF_PLAN_SEEN = "wf_password_seen"                    # the flow plan's key for what the password step saw
+WF_PLAN_SIGNED = "wf_signed_in"                      # and for a completed sign-in to record at 100 (code-tries.py)
 WF_INBUILT_BACKEND = "authentik.core.auth.InbuiltBackend"
 
 
@@ -69,3 +70,12 @@ def wf_password_replaced(seen, pending_pk, current):
     if wf_password_digest(current[1]) != seen["digest"]:
         return "changed"
     return None
+
+
+def wf_signed_due(note, person):
+    """Is this plan entry (code-tries.py's wf_signed_note) a completed sign-in of the account being signed in? Anything
+    else is left unrecorded: no entry (the emergency administrator, who has no code step), a damaged one, another
+    account's."""
+    pk = getattr(person, "pk", None)
+    return (isinstance(note, dict) and isinstance(pk, int) and not isinstance(pk, bool) and note.get("pk") == pk
+            and all(isinstance(note.get(k), str) and note.get(k) != "" for k in ("conn", "address")))

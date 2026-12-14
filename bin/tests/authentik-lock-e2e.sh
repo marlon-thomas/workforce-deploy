@@ -52,6 +52,8 @@
 #     words for a wrong password and nobody is signed in, the emergency administrator and staff (after their code)
 #     alike; one held while nothing changes signs in; with the check before the login (99) taken away, the login
 #     step's own check still signs nobody in; reset-admin.sh ends a sign-in held for admin outright (issue 487);
+#   - Workforce issue 494: a completed sign-in is recorded by that own check, so one refused there or before has no
+#     record, one that finishes has exactly one, and a record that can't be written leaves the sign-in alone;
 #   - the review of issue 474 (findings 1, 2): each policy made to raise inside its own guard refuses the sign-in
 #     (its deny stage's words, the code step still asked, or nobody signed in), and the gates at 20 and 100 refuse
 #     an error raised outside the guard too; reset-admin.sh removes every sign-in method and ends sessions and tokens.
@@ -1000,10 +1002,25 @@ akshell "
 from authentik.core.models import User
 u = User.objects.get(username='pat'); u.set_password('$PW_PAT'); u.save()
 print('same password again')" >/dev/null
+signed() { # signed <source>: the completed sign-ins recorded there (custom_workforce_signed_in), by account
+  sql "select coalesce(string_agg(context->>'wf_user_pk', ' ' order by created), 'none') from authentik_events_event where action = 'custom_workforce_signed_in' and context->>'wf_conn' = '$1'"; }
 release h474c
 check "474: pat, held, the same password set again: refused after the code, nobody signed in" "$(j '[x.get("step") for x in d]' < "$WORK/h474c.json")/$(held_end h474c)" \
   "['name', 'password', 'after', 'code', 'me']/302|denied|$REPLACED|403:None"
+# Workforce issue 494: a completed sign-in is recorded by the login step's own check, so one refused after the code has
+# no record, though its code was right; and the sign-in that does finish has exactly one.
+check "494: pat's refused sign-in: its right code marked, no completed sign-in recorded" \
+  "$(sql "select count(*) from authentik_events_event r join authentik_events_event t on t.context->>'wf_try' = r.context->>'wf_try' where r.action = 'custom_workforce_code_right' and t.action = 'custom_workforce_code_try' and t.client_ip = '192.0.2.203'")/$(signed 192.0.2.203)" 1/none
 check "474: and pat signs in with it afresh" "$(complete s "$IN" "$(xff 192.0.2.203)" pat "$PW_PAT" totp.key)" "$DONE"
+check "494: which records one completed sign-in, pat's" "$(signed 192.0.2.203)" "$PAT_PK"
+# A record that can't be written leaves the sign-in alone: the database refuses that one kind of record.
+sql "create function e2e_no_record() returns trigger language plpgsql as \$\$ begin raise exception 'e2e: no record'; end \$\$" >/dev/null
+sql "create trigger e2e_no_record before insert on authentik_events_event for each row when (new.action = 'custom_workforce_signed_in') execute function e2e_no_record()" >/dev/null
+check "494: the record can't be written: pat signs in all the same" "$(complete s "$IN" "$(xff 192.0.2.207)" pat "$PW_PAT" totp.key)" "$DONE"
+check "494: and that sign-in has no record" "$(signed 192.0.2.207)" none
+sql "drop trigger e2e_no_record on authentik_events_event; drop function e2e_no_record()" >/dev/null
+check "494: the emergency administrator, who has no code step, never has one" \
+  "$(sql "select count(*) from authentik_events_event where action = 'custom_workforce_signed_in' and (context->>'wf_user_pk')::int = $ADMIN_PK")" 0
 # The password disabled meanwhile (authentik's "no usable password").
 hold h474d 192.0.2.204 admin "$ADMIN_474"
 akshell "

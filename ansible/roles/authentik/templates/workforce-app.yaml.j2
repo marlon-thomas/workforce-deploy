@@ -684,8 +684,9 @@ entries:
   # - Each try is recorded before the password is checked (custom_workforce_password_try), under PostgreSQL advisory
   #   locks on the source, its /48 and the pair, so requests at the same moment are taken one at a time; it counts as
   #   wrong until the flow reaches the step after the password (24), which marks it right. A refused request is never
-  #   recorded, so it can't stretch any hold. A completed sign-in is recorded at 31 (custom_workforce_signed_in;
-  #   before 99 and 100 re-check the password, so a sign-in refused there is still recorded: Workforce issue 494).
+  #   recorded, so it can't stretch any hold. A completed sign-in (custom_workforce_signed_in) is recorded by the login
+  #   step's own check (100), once nothing is left to refuse it: one refused at 31, 99 or 100 leaves no record
+  #   (Workforce issue 494).
   # - Wrong passwords before the account's marker no longer count for its pairs: its last password change, or its last
   #   "Unlock sign-in" in Workforce, which only the sign-in status interface below records (custom_workforce_password_
   #   unlock, by this server's clock). No account attribute is read: the application's credential can write those.
@@ -1407,6 +1408,8 @@ entries:
   #   step is never skipped because of it (its failure result is true too).
   # - workforce-codes-paused, before the code step (29) and after it (31): at 31 it first marks this sign-in's code
   #   try right (the code step accepted it), then decides. After five wrong codes even a right one doesn't sign in.
+  #   A sign-in it lets through isn't recorded as completed yet: 99 and 100 may still refuse it, so it leaves what the
+  #   record needs in the flow plan and 100 writes it (Workforce issue 494).
   # An unlock in Workforce doesn't touch it.
   - model: authentik_policies_expression.expressionpolicy
     id: wf-code-try
@@ -1484,6 +1487,8 @@ entries:
             if pk is None:
                 return False
             plan = request.context.get("flow_plan")
+            if plan is not None:
+                plan.context.pop(WF_PLAN_SIGNED, None)     # only this evaluation's own answer may stand
             with transaction.atomic(using="default"):
                 with connections["default"].cursor() as cursor:
                     wf_ak_lock(cursor, (WF_LOCK_CODES, "codes:%d" % int(pk)), (WF_LOCK_CODES, None))
@@ -1499,11 +1504,10 @@ entries:
                     right.add(tid)
                     marked = True
                 paused = wf_codes_paused(tries, right, now) is not None
-                if marked and not paused and wf_signs_in(person, plan):
-                    # A completed sign-in (contract R.2): the right password (23 let it past) and now the right code. It
-                    # makes this source proven (spared its /48's tightening; its address shown to this person's
-                    # organisation in alerts, the owner's Q5), never a workplace (only the operator's list makes one, Q3).
-                    wf_ak_record(WF_SIGNED, WF_KEEP_SIGNED, address, person, wf_user_pk=int(pk), wf_conn=conn)
+            if marked and not paused and wf_signs_in(person, plan):
+                # A completed sign-in (contract R.2) once the login is reached: the right password (23 let it past) and
+                # now the right code. The login step's own check (100) records it.
+                plan.context[WF_PLAN_SIGNED] = wf_signed_note(pk, conn, address)
             return paused
         except Exception as wf_error:
             try:
@@ -1574,7 +1578,10 @@ entries:
   #   (never the policy above negated: authentik turns an error into "fails", which negated would sign the person in),
   #   re-checked when the login is reached (a last check, for a login step that would ever wait for an answer, such as
   #   "remember me"). Only a yes runs the login step: no record, a difference or any error skips it and nobody is
-  #   signed in. The 99 deny stage normally refuses first, with words.
+  #   signed in. The 99 deny stage normally refuses first, with words. On a yes it records the completed sign-in
+  #   (custom_workforce_signed_in, contract R.2) when 31 left one in the flow plan, so only a sign-in nothing refused
+  #   has a record (Workforce issue 494). The record has a guard of its own inside the policy's: an error while writing
+  #   it is logged and leaves the record out, and the comparison alone, made again, decides.
   # Each refuses on an error of its own: 24 and 99 by their guards (an error is a yes, which shows their deny stage),
   # 100 by answering no, inside its guard or not. An error authentik itself raises around a deny stage's policy, before
   # the policy's own code runs, still counts as "fails" there and can't be caught here; 100 is the check that holds then.
@@ -1692,11 +1699,43 @@ entries:
                 return False
             seen = plan.context.get(WF_PLAN_SEEN)
             pending_pk = getattr(plan.context.get("pending_user"), "pk", None)
-            current = None
-            if isinstance(seen, dict) and isinstance(seen.get("pk"), int):
-                # The primary database (never a read replica, which could still hold the old hash).
-                current = User.objects.using("default").filter(pk=seen["pk"]).values_list("pk", "password", "is_active").first()
-            return wf_password_replaced(seen, pending_pk, current) is None
+            def unchanged():
+                current = None
+                if isinstance(seen, dict) and isinstance(seen.get("pk"), int):
+                    # The primary database (never a read replica, which could still hold the old hash).
+                    current = User.objects.using("default").filter(pk=seen["pk"]).values_list("pk", "password", "is_active").first()
+                return wf_password_replaced(seen, pending_pk, current) is None
+            if not unchanged():
+                return False
+            note, person = plan.context.pop(WF_PLAN_SIGNED, None), plan.context.get("pending_user")
+            if not wf_signed_due(note, person):
+                return True
+            try:
+                from authentik.policies.expression.models import ExpressionPolicy as WfShared
+                from django.db import connections, transaction
+                wf_shared = dict()
+                exec(WfShared.objects.get(name="workforce-sign-in-code").expression, wf_shared)
+                with transaction.atomic(using="default"):
+                    with connections["default"].cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '2s'")
+                        cursor.execute("SET LOCAL statement_timeout = '2s'")
+                    # It makes this source proven (spared its /48's tightening; its address shown to this person's
+                    # organisation in alerts, the owner's Q5), never a workplace (only the operator's list makes one, Q3).
+                    wf_shared["wf_ak_record"](wf_shared["WF_SIGNED"], wf_shared["WF_KEEP_SIGNED"], note["address"], person,
+                                              wf_user_pk=note["pk"], wf_conn=note["conn"])
+                    # Writing took a moment, and the login must follow the comparison: made once more, and a password
+                    # changed meanwhile takes the record away again.
+                    still = unchanged()
+                    if not still:
+                        transaction.set_rollback(True, using="default")
+                return still
+            except Exception as wf_unrecorded:
+                try:
+                    ak_logger.warning("workforce: a completed sign-in couldn't be recorded; it isn't refused for that",
+                                      policy="workforce-password-unchanged", error=type(wf_unrecorded).__name__)
+                except Exception:
+                    pass
+            return unchanged()
         except Exception as wf_error:
             try:
                 ak_logger.warning("workforce: an error in a sign-in policy, so it refuses", policy="workforce-password-unchanged",

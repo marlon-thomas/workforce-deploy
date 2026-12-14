@@ -181,9 +181,11 @@ check("bound nowhere", not any("policybinding" in e and "wf-sign-in-status-code"
 check("no decision reads the old unlock attribute", "password_unlocked_at" not in pp.split("# ---- the sign-in status interface")[0]
       .split("def wf_marker")[0] and "attributes" not in pp.split("def wf_ak_marker")[1].split("def ")[0])
 signed = next((e for e in entries if "id: wf-codes-paused\n" in e), "")
-check("a completed sign-in (password and code) is recorded at 31 (contract R.2)",
-      "wf_ak_record(WF_SIGNED, WF_KEEP_SIGNED, address, person, wf_user_pk=int(pk), wf_conn=conn)" in signed
-      and "if marked and not paused and wf_signs_in(person, plan):" in signed)
+check("a completed sign-in (password and code) is left in the plan at 31, never recorded there (contract R.2; issue 494)",
+      "if marked and not paused and wf_signs_in(person, plan):" in signed
+      and "plan.context[WF_PLAN_SIGNED] = wf_signed_note(pk, conn, address)" in signed and "WF_SIGNED," not in signed)
+check("and only the login step's own check records one", [m.group(1) for e in entries for m in
+      [re.search(r"\n    id: ([\w-]+)\n", "\n" + e)] if m and '"WF_SIGNED"]' in e] == ["wf-password-unchanged"])
 # Contract 3.9: authentik's user-settings page can't write attributes.workforce (only the name and locale fields).
 settings_stage = next((e for e in entries if "name: default-user-settings }" in e), "")
 check("the user's own settings have only authentik's name and locale fields (attributes.settings.locale)",
@@ -233,8 +235,13 @@ unchanged_p = next((e for e in entries if "id: wf-password-unchanged\n" in e), "
 check("474: workforce-password-unchanged: the same comparison, answered the other way round",
       'User.objects.using("default").filter(pk=seen["pk"]).values_list("pk", "password", "is_active").first()' in unchanged_p
       and "return wf_password_replaced(seen, pending_pk, current) is None" in unchanged_p
+      and "if not unchanged():\n                return False" in unchanged_p
       and "if plan is None:\n                return False" in unchanged_p
       and "{% include 'password-unchanged.py' %}" in unchanged_p)
+check("494: the record comes after the comparison, which is made again before the sign-in goes on",
+      0 < unchanged_p.find("if not unchanged():\n                return False") < unchanged_p.find('"WF_SIGNED"]')
+      < unchanged_p.find("still = unchanged()") and unchanged_p.count("return True") == 1
+      and "            return unchanged()\n        except Exception as wf_error:" in unchanged_p)
 others = [order(e) for e in entries if "flowstagebinding" in e and "slug, default-authentication-flow]" in e
           and "state: absent" not in e and e not in (deny_474, login_b)]
 check("474: nothing else between the check and the login", bool(others) and max(others) < 99)

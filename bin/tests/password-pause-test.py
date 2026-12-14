@@ -608,6 +608,121 @@ fake_policies = types.ModuleType("authentik.policies.expression.models")
 fake_policies.ExpressionPolicy = type("ExpressionPolicy", (), {"objects": SharedCode()})
 sys.modules["authentik.policies.expression.models"] = fake_policies
 policies.pop("workforce-no-first-run-page", None)      # "return False" alone
+
+# ---- Workforce issue 494: a completed sign-in is recorded by the login step's own check (100), once the comparison of
+# the password says go on, from what 31 left in the flow plan; never before 99 and 100 have had their say. The two
+# policies as authentik holds them, with the shared code's own functions, except the four that reach authentik.
+check("494: one name for the plan's entry in both files", un.get("WF_PLAN_SIGNED"), g("WF_PLAN_SIGNED"))
+BOOK = {"records": [], "tries": [], "right": [], "fails": None, "during": None, "open": 0, "undone": 0}
+class Atomic:
+    """transaction.atomic: what was recorded inside goes again after an error or set_rollback."""
+    def __enter__(self):
+        self.before, BOOK["rollback"] = len(BOOK["records"]), False
+        BOOK["open"] += 1
+    def __exit__(self, kind, value, tb):
+        BOOK["open"] -= 1
+        if kind is not None or BOOK["rollback"]:
+            BOOK["undone"] += len(BOOK["records"]) - self.before
+            del BOOK["records"][self.before:]
+        return False
+class Cursor:
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def execute(self, sql, args=None): check("494: only this transaction's limits are set", "SET LOCAL " in sql, True)
+def fake_record(action, keep, address, user=None, **context):
+    if BOOK["fails"]:
+        raise BOOK["fails"]
+    BOOK["records"].append((action, address, getattr(user, "pk", None), context))
+    if action == "workforce_code_right":
+        BOOK["right"].append(context["wf_try"])
+    if BOOK["during"]:
+        BOOK["during"]()
+fake_db = types.ModuleType("django.db")
+fake_db.connections = {"default": types.SimpleNamespace(cursor=Cursor)}
+def rollback(on, using=None):
+    check("494: rolled back on the primary database, inside the transaction", (on, using, BOOK["open"]), (True, "default", 1))
+    BOOK["rollback"] = True
+fake_db.transaction = types.SimpleNamespace(atomic=lambda using=None: Atomic(), set_rollback=rollback)
+fake_tz = types.ModuleType("django.utils.timezone")
+import datetime as dt
+fake_tz.now = lambda: dt.datetime.fromtimestamp(base, dt.timezone.utc)
+fake_utils = types.ModuleType("django.utils"); fake_utils.timezone = fake_tz
+wf_fake = types.ModuleType("wf_fake")
+wf_fake.wf_ak_subject = lambda request: (None, request.user, "u:7", "192.0.2.9", "192.0.2.9")
+wf_fake.wf_ak_lock = lambda cursor, *locks: None
+wf_fake.wf_ak_rows = lambda action, since, within=None, most=None, **context: [
+    (base - 5, {"wf_try": t}) for t in (BOOK["tries"] if action == "workforce_code_try" else BOOK["right"])]
+wf_fake.wf_ak_record = fake_record
+for name, mod in (("django", types.ModuleType("django")), ("django.db", fake_db), ("django.utils", fake_utils),
+                  ("django.utils.timezone", fake_tz), ("wf_fake", wf_fake)):
+    sys.modules[name] = mod
+REAL_SHARED = SHARED_CODE
+SHARED_CODE = REAL_SHARED + "\nfrom wf_fake import wf_ak_subject, wf_ak_lock, wf_ak_rows, wf_ak_record\n"
+at_31, at_99, at_100 = (as_authentik(n, policies[n]) for n in
+                        ("workforce-codes-paused", "workforce-password-replaced", "workforce-password-unchanged"))
+class Staff:
+    def __init__(self, pk, password):
+        self.pk, self.password, self.username, self.is_active, self.type = pk, password, "pat", True, "internal"
+def ask(policy, plan):
+    req, log = Req(plan), Logger()
+    req.user = plan.context.get("pending_user")
+    return policy(req, {}, None, log, None), [kw.get("error") for m, kw in log.lines]
+def held_at_the_code(tid="t1", wrong=0):
+    """A staff sign-in whose code the code step has just accepted: its try recorded, the password seen at 24."""
+    DB.clear(); DB[7] = {"pk": 7, "password": H1, "is_active": True}
+    BOOK.update(records=[], tries=["w%d" % i for i in range(wrong)] + [tid], right=[], fails=None, during=None, undone=0)
+    return Plan({"pending_user": Staff(7, H1), "user_backend": INBUILT, "wf_password_seen": seen_of(7, H1, INBUILT),
+                 "wf_code_try": tid})
+def signed_records():
+    return [r for r in BOOK["records"] if r[0] == "workforce_signed_in"]
+ONE = [("workforce_signed_in", "192.0.2.9", 7, {"wf_user_pk": 7, "wf_conn": "192.0.2.9"})]
+
+p = held_at_the_code()
+check("494: 31 lets a right code through", ask(at_31, p), (False, []))
+check("494: and has marked the code right, but recorded no completed sign-in", [r[0] for r in BOOK["records"]], ["workforce_code_right"])
+check("494: 99 and 100 let it through", (ask(at_99, p), ask(at_100, p)), ((False, []), (True, [])))
+check("494: one completed sign-in recorded, for this account, source and address", signed_records(), ONE)
+check("494: nothing left in the plan; asked again, 100 says yes and records nothing more",
+      ("wf_signed_in" in p.context, ask(at_100, p), signed_records()), (False, (True, []), ONE))
+# The issue itself: held past the password step, the password replaced meanwhile.
+p = held_at_the_code(); DB[7]["password"] = H1_RESALTED
+check("494: the password changed while it was held: 31 goes on, 99 refuses", (ask(at_31, p), ask(at_99, p)), ((False, []), (True, [])))
+check("494: 100 refuses too (were 99 not there), and no completed sign-in is recorded", (ask(at_100, p), signed_records()), ((False, []), []))
+p = held_at_the_code(); ask(at_31, p); ask(at_99, p); DB[7]["password"] = H1_RESALTED
+check("494: changed between 99 and 100: refused, no record", (ask(at_100, p), signed_records()), ((False, []), []))
+# Changed while 100 writes the record: the comparison made again refuses, and takes the record with it.
+p = held_at_the_code(); ask(at_31, p); BOOK["during"] = lambda: DB[7].update(password=H1_RESALTED)
+check("494: changed while the record is written: refused, the record undone", (ask(at_100, p), signed_records(), BOOK["undone"]), ((False, []), [], 1))
+# A record that can't be written neither refuses the sign-in nor lets one through.
+p = held_at_the_code(); ask(at_31, p); BOOK["fails"] = RuntimeError("the events table is full of secrets")
+check("494: the record can't be written: signed in, no record, the kind of error logged", (ask(at_100, p), signed_records()), ((True, ["RuntimeError"]), []))
+def lost():
+    DB[7].update(password=H1_RESALTED)
+    raise RuntimeError("lost")
+p = held_at_the_code(); ask(at_31, p); BOOK["during"] = lost
+check("494: it can't be written and the password changed meanwhile: refused", (ask(at_100, p), signed_records()), ((False, ["RuntimeError"]), []))
+p = held_at_the_code(); ask(at_31, p); SharedCode.missing = True
+check("494: the shared code is gone: signed in, no record", (ask(at_100, p), signed_records()), ((True, ["LookupError"]), []))
+check("494: at 31 the same refuses (nobody gets past the codes' check without it)", ask(at_31, held_at_the_code()), (True, ["LookupError"]))
+# The emergency administrator, who has no code step: no entry, so no record, and the shared code isn't even loaded.
+DB[1] = {"pk": 1, "password": H1, "is_active": True}
+p = Plan({"pending_user": Staff(1, H1), "user_backend": INBUILT, "wf_password_seen": seen_of(1, H1, INBUILT)})
+check("494: the emergency administrator signs in with no record, without the shared code", (ask(at_100, p), signed_records()), ((True, []), []))
+SharedCode.missing = False
+# Never an entry 31 didn't just leave: paused codes, a code that isn't this request's, a service account, someone else's.
+p = held_at_the_code(wrong=5); p.context["wf_signed_in"] = {"pk": 7, "conn": "192.0.2.9", "address": "192.0.2.9"}
+check("494: codes paused: refused at 31, the entry gone", (ask(at_31, p), "wf_signed_in" in p.context, signed_records()), ((True, []), False, []))
+p = held_at_the_code(); BOOK["tries"] = []
+check("494: no code try of this request: no entry", (ask(at_31, p), "wf_signed_in" in p.context), ((False, []), False))
+p = held_at_the_code(); p.context["pending_user"].type = "service_account"
+check("494: a service account: no entry", (ask(at_31, p), "wf_signed_in" in p.context), ((False, []), False))
+due = un["wf_signed_due"]
+check("494: an entry that is another account's, or damaged, isn't recorded", [due(x, Staff(7, H1)) for x in (
+    {"pk": 8, "conn": "c", "address": "a"}, {"pk": 7, "conn": "c"}, {"pk": 7, "conn": "", "address": "a"}, {"pk": True}, [7], None)]
+    + [due({"pk": 7, "conn": "c", "address": "a"}, None)], [False] * 7)
+SHARED_CODE = REAL_SHARED
+for mod in ("django", "django.db", "django.utils", "django.utils.timezone", "wf_fake"):
+    del sys.modules[mod]
 check("474 errors: every policy the blueprint binds has a refusing value here", sorted(policies), sorted(REFUSING))
 for name, src in sorted(policies.items()):
     want = REFUSING.get(name)
