@@ -32,6 +32,9 @@ cat > "$FAKE/docker" <<'SH'
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >> "$FAKE_CALLS"
 case "$*" in
+  "pull "*)
+    if [ -f "$FAKE_SENT/pull-refused" ]; then echo "Error response from daemon: error from registry: denied" >&2; exit 1; fi
+    if [ -f "$FAKE_SENT/pull-resets" ]; then rm -f "$FAKE_SENT/pull-resets"; echo "read: connection reset by peer" >&2; exit 1; fi ;;
   # The release-signature gate (bin/lib/signatures.sh) as a signed release answers it (a fictitious digest).
   *"triangulate --type digest "*) ref="${!#}"; printf '%s@sha256:%064d\n' "${ref%:*}" 0 ;;
   *"image inspect --format"*org.opencontainers.image.version*) printf '0.0.0\n' ;;
@@ -153,6 +156,27 @@ GOT="$(json_get "$SENT/vars-1.json" ak_admin_password)"
 check "installed, run again: the playbook doesn't get the record" "$([ -n "$GOT" ] && [ "$GOT" != "$REC" ] && echo random)" random
 same "installed, run again: admin keeps its password" "$(cat "$SENT/admin-made-with")" "$REC"
 contains "installed, run again: it still says where the record is" "$(cat "$WORK/out2b")" "cat ./secrets/initial-admin-password"
+
+# --- the registry refuses the pull after the signature checked out (Workforce issue 160): the one hint there is
+# (bin/lib/signatures.sh), and the playbook isn't run.
+: > "$FAKE_CALLS"; touch "$SENT/pull-refused"
+install_in "$B" /dev/null "$WORK/out2c"; check "pull refused: stops" "$?" 1
+rm -f "$SENT/pull-refused"
+HINT="$(. "$B/bin/lib/signatures.sh" && registry_login_hint)"
+contains "pull refused: the way out, as every script says it" "$(cat "$WORK/out2c")" "$HINT"
+contains "pull refused: the registry's own reason" "$(cat "$WORK/out2c")" "error from registry: denied"
+check "pull refused: the playbook isn't run, and the pull isn't tried again" "$(grep -c '^ansible-playbook' "$FAKE_CALLS"):$(grep -c '^docker pull' "$FAKE_CALLS")" 0:1
+: > "$FAKE_CALLS"; touch "$SENT/pull-resets"
+install_in "$B" /dev/null "$WORK/out2c"; check "the network resets the pull once: it tries again and carries on" "$?:$(grep -c '^docker pull' "$FAKE_CALLS")" 0:2
+contains "the network resets the pull once: said" "$(cat "$WORK/out2c")" "Pull attempt 1 failed"
+
+# --- a .env bash can't read: named in words before anything else, and left as it is
+cp "$B/.env" "$WORK/env.good"; printf 'OPERATOR_NOTE=fictitious note\n' >> "$B/.env"; cp "$B/.env" "$WORK/env.bad"; : > "$FAKE_CALLS"
+install_in "$B" /dev/null "$WORK/out2d"; check "a .env that can't be read: stops" "$?" 1
+contains "a .env that can't be read: which setting" "$(cat "$WORK/out2d")" "Nothing was changed: .env line $(wc -l < "$WORK/env.bad" | tr -d ' '): OPERATOR_NOTE's value has a space but no quotes"
+check "a .env that can't be read: its value isn't shown" "$(grep -c 'fictitious note' "$WORK/out2d")" 0
+check "a .env that can't be read: left as it was, nothing run" "$(cmp -s "$B/.env" "$WORK/env.bad" && echo same):$(grep -c -e '^ansible-playbook' -e 'docker pull' "$FAKE_CALLS")" same:0
+cp "$WORK/env.good" "$B/.env"
 
 # ------------------------------------------------------------------ fails before the blueprint made admin
 B="$WORK/before"; make_bundle "$B"; reset_run

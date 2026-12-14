@@ -275,9 +275,11 @@ preflight_and_pull() {
   PULL_ERR=""
   ATTEMPT=1
   while true; do
-    PULL_ERR="$(docker pull "${APP_REF}" 2>&1 >/dev/null | tail -2)"
-    if [ -z "$PULL_ERR" ]; then break; fi
-    if [ "$ATTEMPT" -ge 4 ]; then break; fi
+    # In an `if`: a bare assignment from a pull that fails would end the whole script there, with nothing said (set -e).
+    if PULL_ERR="$(docker pull "${APP_REF}" 2>&1 >/dev/null)"; then PULL_ERR=""; break; fi
+    PULL_ERR="$(printf '%s\n' "${PULL_ERR:-docker pull failed and gave no reason}" | tail -n 2)"
+    # Trying again can't help a login the registry refuses.
+    if [ "$ATTEMPT" -ge 4 ] || registry_login_refused <(printf '%s\n' "$PULL_ERR"); then break; fi
     warn "Pull attempt $ATTEMPT failed — waiting 15s and resuming (cached layers are kept)…"
     ATTEMPT=$((ATTEMPT+1))
     sleep 15
@@ -285,6 +287,11 @@ preflight_and_pull() {
 
   if [ -n "$PULL_ERR" ]; then
     echo "     last error: $PULL_ERR"
+    # The stored GitHub token, which the signature check just above got through with, can still be refused here.
+    if registry_login_refused <(printf '%s\n' "$PULL_ERR"); then
+      registry_login_hint
+      fail "Could not pull ${APP_REF}: the registry refused this server's login. No Workforce image was started."
+    fi
     if docker manifest inspect "${APP_REF}" >/dev/null 2>&1; then
       case "$PULL_ERR" in
         *"connection reset"*|*timeout*|*EOF*)
@@ -294,20 +301,12 @@ preflight_and_pull() {
             || echo "precedence ::ffff:0:0/96  100" >> /etc/gai.conf
           fail "IPv4 preference set — re-run me and the pull resumes from cached layers."
           ;;
-        *denied*|*authentication*|*unauthorized*)
-          fail "The image exists but your stored registry credential cannot pull it
-     (expired/revoked GitHub token or missing read:packages scope).
-     Fix: docker login ghcr.io -u <github-user>   (fresh read:packages token),
-     then re-run me."
-          ;;
         *)
           fail "Could not pull ${APP_REF} — see the last error above."
           ;;
       esac
     else
-      fail "The image ${APP_REF} can't be fetched (or the token cannot
-     see it). If the token is fresh and scoped read:packages, check the image name
-     in .env."
+      fail "The image ${APP_REF} can't be fetched: the reason is just above."
     fi
   fi
   WRONG_VERSION="$(release_version_problem "${APP_REF}" "${APP_VERSION}")"
@@ -918,6 +917,11 @@ if [ -f .env ]; then
     warn "This deployment is already configured (.env exists) — resuming…"
     # The handover from root doesn't carry SERVICE_USER into this shell.
     SERVICE_USER="${SERVICE_USER:-workforce_app_sa}"
+    # A line bash can't read would stop it here with a puzzling error: say which, as update.sh does.
+    # shellcheck source=lib/env-file.sh
+    . ./bin/lib/env-file.sh
+    ENV_PROBLEM="$(env_file_problem .env)"
+    [ -z "$ENV_PROBLEM" ] || fail "Nothing was changed: ${ENV_PROBLEM}"
     # shellcheck disable=SC1091
     . ./.env
     APP_VERSION="${INSTALL_VERSION}"   # .env's own, settled at the start
