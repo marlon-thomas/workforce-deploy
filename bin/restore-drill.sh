@@ -32,8 +32,10 @@
 # by the same restore.sh customers use.
 #
 # Exit 0 = PASS. Exit 6 = the key given doesn't open this copy, or can't be read: nothing was tested, and it
-# says nothing about the backup. Exit 1 = anything else, a backup that doesn't restore included. Scheduling (nightly, against the newest off-site archive) is
-# deliberately left to the operator — see RUNBOOK.md.
+# says nothing about the backup. Exit 1 = anything else. Its last line says which: "the backup is NOT restorable" (it
+# doesn't restore) and "RESTORE DRILL FAILED" (it restores, but a part is missing) are about the backup; any other
+# means that the drill couldn't run. Scheduling (nightly, against the newest off-site archive) is deliberately left to
+# the operator — see RUNBOOK.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUNDLE="$(pwd)"

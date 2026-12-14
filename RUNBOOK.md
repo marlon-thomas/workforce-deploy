@@ -968,12 +968,20 @@ appliance. Copy an archive off the box (or from the off-site target), then:
 
 An encrypted off-site copy also needs its private key, in a file on the machine running the drill (a file with
 several keys is fine: the one that opens the copy is used). It reaches the drill container through stdin only;
-delete that file afterwards. If the key isn't the one the copy was made for, the drill says so as soon as the copy is there
-and ends with exit code 6: nothing was tested, and it says nothing about the backup. Only exit code 1 with "the backup is
-NOT restorable" is about the backup:
+delete that file afterwards:
 
     GHCR_TOKEN_FILE=~/.config/workforce-dev/ghcr-read.token BACKUP_IDENTITY_FILE=<key file> \
       ./bin/restore-drill.sh <archive>.tar.gz.age
+
+How it ends:
+
+| Exit code and last line | What it means |
+|---|---|
+| 0, "RESTORE DRILL PASSED" | the backup restores, and everything in it landed |
+| 1, "the backup is NOT restorable" | about the backup: it doesn't restore. Don't rely on it |
+| 1, "RESTORE DRILL FAILED" | about the backup: it restores, but what the lines marked FAIL name is missing (no sign-in accounts, fewer evidence files than it should have, say). Don't rely on it until a drill of it passes |
+| 6 | the key isn't the one the copy was made for, or can't be read: nothing was tested, and it says nothing about the backup. The drill says so as soon as the copy is there |
+| anything else | the drill itself couldn't run (its message says why): nothing was tested |
 
 On the devbox, the drill needs an Incus project that allows nesting and a fixed address, because the
 bridges there don't hand out DHCP addresses:

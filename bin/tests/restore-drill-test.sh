@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # restore-drill-test.sh — hermetic self-test of what bin/restore-drill.sh says when a drill fails (Workforce issue 68):
-# the wrong key is the wrong key, shown before anything is started, and only a copy that doesn't restore is "NOT
-# restorable". The real script and bin/lib/common.sh; incus, docker and age are fakes on PATH, and restore.sh in the
+# the wrong key is the wrong key, shown before anything is started, only a copy that doesn't restore is "NOT
+# restorable", and one that restores without everything it should hold fails the drill, by name. The real script and bin/lib/common.sh; incus, docker and age are fakes on PATH, and restore.sh in the
 # drill container is a stand-in (its own exit codes, with a real age: bin/tests/backup-encrypt-test.sh).
 #   ./bin/tests/restore-drill-test.sh      exit 0 = all pass
 # No Docker, no Incus, no network. Every key here is made up, and none is ever printed.
@@ -68,9 +68,9 @@ cat > "$WORK/fake/docker" <<'SH'
 echo "docker $*" >> "$STATE/calls"
 case "$*" in
   "login "*) cat >/dev/null ;;
-  *flyway_schema_history*) echo "161 (latest 161)" ;;
-  *authentik_core_user*) echo 7 ;;
-  *"compose run "*) echo 2 ;;
+  *flyway_schema_history*) echo "${FAKE_MIGRATIONS-161 (latest 161)}" ;;
+  *authentik_core_user*) echo "${FAKE_ACCOUNTS-7}" ;;
+  *"compose run "*) echo "${FAKE_OBJECTS-2}" ;;
 esac
 exit 0
 SH
@@ -79,7 +79,8 @@ chmod +x "$WORK"/fake/*
 
 # --- the copies
 mkdir -p "$WORK/data"; ( cd "$WORK/data" && mkdir e && echo 1 > e/a && echo 2 > e/b && tar -cf evidence.tar e && echo d > database.dump && echo a > authentik.dump
-  tar -czf "$WORK/copies/plain.tar.gz" database.dump authentik.dump evidence.tar )
+  tar -czf "$WORK/copies/plain.tar.gz" database.dump authentik.dump evidence.tar
+  tar -czf "$WORK/copies/no-sign-in.tar.gz" database.dump evidence.tar; tar -czf "$WORK/copies/no-evidence.tar.gz" database.dump authentik.dump )
 { printf 'age-encryption.org/v1\n-> %s\n---\n' "$RIGHT"; cat "$WORK/copies/plain.tar.gz"; } > "$WORK/copies/copy.tar.gz.age"
 printf 'age-encryption.org/v1 but not a whole one' > "$WORK/copies/damaged.tar.gz.age"
 
@@ -87,7 +88,7 @@ drill() { # drill <restore.sh's exit code> <copy> [key file]
   rm -rf "$WORK/state"; mkdir -p "$WORK/state"; : > "$WORK/state/calls"; : > "$WORK/state/args"; : > "$WORK/state/age"
   [ -z "${AGE_BROKEN:-}" ] || : > "$WORK/state/age-broken"
   env -i PATH="$WORK/fake:$PATH" HOME="$WORK" STATE="$WORK/state" FAKE_RESTORE_RC="$1" GHCR_TOKEN_FILE="$WORK/token" \
-    ${3:+BACKUP_IDENTITY_FILE="$3"} bash "$WORK/b/bin/restore-drill.sh" "$WORK/copies/$2" > "$WORK/out" 2>&1
+    ${LANDED:+"$LANDED"} ${3:+BACKUP_IDENTITY_FILE="$3"} bash "$WORK/b/bin/restore-drill.sh" "$WORK/copies/$2" > "$WORK/out" 2>&1
   RC=$?
 }
 started() { grep -c 'docker compose up' "$WORK/state/calls"; }
@@ -127,6 +128,21 @@ check "restore.sh itself says it's the key: exit 6" "$RC" 6; says "restore.sh sa
 
 drill 0 plain.tar.gz; check "a plain archive: no key, no age" "$RC/$(wc -l < "$WORK/state/age" | tr -d ' ')" 0/0
 drill 1 plain.tar.gz; check "a plain archive that doesn't restore" "$RC" 1; says "a plain archive that doesn't restore" "the backup is NOT restorable"
+
+# --- it restores, but not everything landed: about the backup too, though restore.sh found nothing wrong (RUNBOOK,
+# "Restore drill", says which endings are)
+landed() { # landed <label> <what the fakes answer> <copy> <the FAIL line>
+  LANDED="$2" drill 0 "$3" "$WORK/right"
+  check "$1: exit 1" "$RC" 1; says "$1" "RESTORE DRILL FAILED for"; never "$1" "RESTORE DRILL PASSED"; never "$1" "NOT restorable"
+  check "$1: named, and only that" "$(grep '^ FAIL ' "$WORK/out" | tr -s ' ')" " FAIL $4"
+}
+landed "no sign-in accounts" FAKE_ACCOUNTS=0 copy.tar.gz.age "sign-in DB no authentik users restored"
+landed "the sign-in database doesn't answer" FAKE_ACCOUNTS= plain.tar.gz "sign-in DB no authentik users restored"
+landed "no migrations" "FAKE_MIGRATIONS=0 (latest none)" plain.tar.gz "app DB no successful migrations restored"
+landed "fewer evidence files than the copy has" FAKE_OBJECTS=1 copy.tar.gz.age "evidence bucket has 1 objects, archive has 2"
+landed "no sign-in database in the copy" "" no-sign-in.tar.gz "sign-in DB archive has no authentik.dump (pre-fix backup format)"
+landed "no evidence in the copy" "" no-evidence.tar.gz "evidence archive has no evidence.tar (pre-fix backup format)"
+check "RUNBOOK says that both endings are about the backup" "$(grep -c '^| 1, "\(the backup is NOT restorable\|RESTORE DRILL FAILED\)" | about the backup: ' "$REPO/RUNBOOK.md")" 2
 
 echo "restore drill self-test: ${PASS} passed, ${FAILN} failed"
 [ "$FAILN" -eq 0 ]
