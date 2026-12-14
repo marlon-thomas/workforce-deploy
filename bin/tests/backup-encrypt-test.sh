@@ -256,6 +256,23 @@ before_change pre-update; check "rsync on the host: the update goes on" "$?" 0
 check "rsync on the host: the host sends it, as before" "$(in_container):$(grep -c 'Off-site copy failed — nothing was sent' "$WORK/out")" "0:1"
 rm -f "$B/backups/cron.log"
 
+# --- 4c. uninstall.sh: the data is deleted only with the typed word AND a final backup made just before
+uninstall() { # uninstall <typed answer> — the stack's own calls are then in $WORK/downs, one per line
+  ( cd "$B" && bash ./bin/uninstall.sh ) <<<"$1" > "$WORK/out" 2>&1; local rc=$?
+  grep -o 'docker compose down.*' "$FAKE_CALLS" > "$WORK/downs"; return "$rc"
+}
+set_env "" ""
+uninstall DELETE-DATA; check "uninstall, typed: works" "$?" 0
+check "uninstall, typed: a final backup first" "$(tagged final)" 1
+check "uninstall, typed: stopped, then the data deleted" "$(tr '\n' ',' < "$WORK/downs")" "docker compose down,docker compose down -v,"
+set_env "" ""
+uninstall delete; check "uninstall, anything else typed: the data is kept" "$?:$(tr '\n' ',' < "$WORK/downs")" "0:docker compose down,"
+set_env "" ""; mv "$B/backups" "$WORK/backups.aside"; printf 'not a folder' > "$B/backups"
+uninstall DELETE-DATA; check "uninstall, no backup made: stopped, and nothing deleted" "$?:$(tr '\n' ',' < "$WORK/downs")" "1:docker compose down,"
+lacks "uninstall, no backup made: deleting isn't offered" "$(cat "$WORK/out")" "Type DELETE-DATA"
+contains "uninstall, no backup made: why" "$(cat "$WORK/out")" "may be the only copy"
+rm -f "$B/backups"; mv "$WORK/backups.aside" "$B/backups"
+
 # --- the local archive never holds the server's settings or secrets, whatever else happens
 set_env "" ""
 run_backup

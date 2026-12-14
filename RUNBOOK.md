@@ -757,7 +757,7 @@ creates; both email the same outside address as §7b.
 ## 8. Finished testing?
 
 ```bash
-./bin/uninstall.sh     # stops everything, keeps a final backup, data kept unless you type DELETE-DATA
+./bin/uninstall.sh     # stops everything, keeps a final backup, data kept unless you type DELETE-DATA (not offered if that backup failed)
 ```
 Then destroy the VPS at the provider. Total cost: pennies of hourly billing.
 
@@ -971,7 +971,8 @@ health (or `./bin/backup.sh --offsite-only`), which sends the newest archive by 
 
 The backup that `./bin/update.sh`, `./bin/upgrade-authentik.sh` and `./bin/uninstall.sh` start with goes off-site too. For an
 rsync target the backup container sends it, since the server itself has no rsync. If that copy fails, the script says so
-and carries on with the backup that is on the server; it stops only when there is no backup at all.
+and carries on with the backup that is on the server. When there is no backup at all, an update and an authentik upgrade
+stop before they change anything; `uninstall.sh` still stops the system, but won't delete its data.
 
 ### Encryption
 
