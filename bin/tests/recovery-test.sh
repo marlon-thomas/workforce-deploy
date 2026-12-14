@@ -68,6 +68,9 @@ REAL_TAR="$(command -v tar)"; REAL_RM="$(command -v rm)"
 cat > "$FAKE/tar" <<SH
 #!/usr/bin/env bash
 case "\$*" in
+  --version)
+    # As long an answer as a pipe can't hold: whoever stops reading at the first line kills whoever is writing.
+    if [ -f "\$FAKE_SENT/tar-says-much" ]; then "$REAL_TAR" --version; for i in {1..3000}; do echo "GNU tar, and more about it, line \$i"; done; exit 0; fi ;;
   *-xi*|*-ti*)
     if [ -f "\$FAKE_SENT/tar-write-fails" ]; then cat > /dev/null; echo "tar: .env: Cannot write: No space left on device" >&2; exit 2; fi
     if [ -f "\$FAKE_SENT/tar-fails-after" ]; then "$REAL_TAR" "\$@"; echo "tar: secrets/x: Cannot write: No space left on device" >&2; exit 2; fi ;;
@@ -460,7 +463,7 @@ contains "stage restored: an archive" "$(cat "$WORK/out")" "Wrote backups/"
 rm -f "$B/state/recovery-in-progress"
 
 # ------------------------------------------------------------------ what needs real encryption
-HAVE_GNU=0; tar --version 2>/dev/null | grep -q GNU && HAVE_GNU=1
+HAVE_GNU=0; case "$(tar --version 2>/dev/null)" in *"GNU tar"*) HAVE_GNU=1 ;; esac   # not `| grep -q`: see recover.sh
 if [ -z "$REAL_AGE" ] || [ -z "$REAL_KEYGEN" ] || [ "$HAVE_GNU" -eq 0 ]; then
   SKIPPED=1
   echo "SKIP: this needs a real age and GNU tar, so the recovery itself did not run here (CI's alpine step runs it)."
@@ -513,6 +516,14 @@ else
   # A tar cut off part-way, in a perfectly good gzip: what a read error in the middle of sending leaves.
   rm -rf "$WORK/cfg2"; cp -a "$WORK/cfg" "$WORK/cfg2"
   pack_cfg | head -c 3000 | gzip -c > "$WORK/forge.tgz"; forge cut-tar
+  # A good copy with a long list of files: longer than a pipe holds.
+  rm -rf "$WORK/cfg2"; cp -a "$WORK/cfg" "$WORK/cfg2"; mkdir "$WORK/cfg2/secrets/many"
+  LONG_NAME="$(printf 'n%.0s' {1..120})"
+  for i in {1..300}; do printf 'fictitious %s' "$i" > "$WORK/cfg2/secrets/many/$LONG_NAME-$i"; done
+  ( cd "$WORK/cfg2" && find .env secrets -type f ! -name .config-manifest -exec sha256sum {} + > "$WORK/manifest" && cat "$WORK/manifest" > secrets/.config-manifest )
+  pack_cfg | gzip -c > "$WORK/forge.tgz"; forge long-list
+  rm -rf "$WORK/cfg2"; cp -a "$WORK/cfg" "$WORK/cfg2"
+  pack_cfg | head -c 3000 | gzip -c > "$WORK/forge.tgz"
   # The second part is broken, so restore.sh can't vouch for the copy, though the data is whole.
   head -c 200 "$WORK/forge.tgz" > "$WORK/forge2.tgz"; mv "$WORK/forge2.tgz" "$WORK/forge.tgz"; forge bad-tail
 
@@ -520,6 +531,11 @@ else
   rchk() { bash "$REPO/bin/recover.sh" --check "$@" > "$WORK/out" 2>&1; }
   rchk --identity "$WORK/key.txt" "$COPY"; check "--check: a good copy" "$?" 0
   contains "--check: says what's in it" "$(cat "$WORK/out")" "holds the data, the settings and"
+  # A long answer from tar, or a long list of files, must not pass for a missing tar or a damaged copy.
+  touch "$SENT/tar-says-much"
+  rchk --identity "$WORK/key.txt" "$COPY"; check "--check: however much tar says about itself" "$?" 0
+  rm -f "$SENT/tar-says-much"
+  rchk --identity "$WORK/key.txt" "$WORK/long-list.tar.gz.age"; check "--check: however long the list of files" "$?" 0
   rchk --identity "$WORK/key.txt" "$WORK/old-format.tar.gz.age"; check "--check: an older copy" "$?" 3
   rchk --identity "$WORK/other-key.txt" "$COPY"; check "--check: the wrong key" "$?" 6
   head -c "$(( $(wc -c < "$COPY") - 100 ))" "$COPY" > "$WORK/cut.tar.gz.age"

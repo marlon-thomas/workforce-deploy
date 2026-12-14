@@ -74,7 +74,9 @@ trap cleanup EXIT
 # gzip both check what they read, to the very end.
 copy_stream() { age_decrypt < "$COPY" 2>/dev/null | gzip -dc 2>/dev/null; }
 
-gnu_tar() { tar --version 2>/dev/null | grep -q GNU; }
+# The whole of tar's answer is read before it's looked at. Through a pipe, `grep -q` stops at the first match, tar
+# can then die of a closed pipe, and pipefail makes that "no GNU tar" now and then. The same below, for the listing.
+gnu_tar() { case "$(tar --version 2>/dev/null)" in *"GNU tar"*) return 0 ;; *) return 1 ;; esac; }
 
 # pick_identity — of the keys read, the one that opens this copy. A key file can hold several, and
 # stdin, the way to restore.sh, carries one. Returns 6 if age says none of them is the key for it, and 1
@@ -125,10 +127,10 @@ if [ "$CHECK" -eq 1 ]; then
   SEEN="$(copy_stream | tar -xif - --to-command="$LOOK_AT" 2>/dev/null; echo "RC ${PIPESTATUS[*]}")"
   read -r _ RC_STREAM RC_TAR <<< "$(printf '%s\n' "$SEEN" | tail -n 1)"
   if [ "$RC_STREAM" -ne 0 ] || [ "$RC_TAR" -ne 0 ]; then echo "$DAMAGED_WORDS"; exit 1; fi
-  if ! printf '%s\n' "$SEEN" | grep -qx 'D database.dump'; then echo "$DAMAGED_WORDS"; exit 1; fi
-  if ! printf '%s\n' "$SEEN" | grep -q '^H .*  \.env$'; then
+  if ! grep -qx 'D database.dump' <<< "$SEEN"; then echo "$DAMAGED_WORDS"; exit 1; fi
+  if ! grep -q '^H .*  \.env$' <<< "$SEEN"; then
     # The manifest comes first, so with it and no .env the settings were cut off rather than never there.
-    if printf '%s\n' "$SEEN" | grep -q '^M '; then echo "$DAMAGED_WORDS"; exit 1; fi
+    if grep -q '^M ' <<< "$SEEN"; then echo "$DAMAGED_WORDS"; exit 1; fi
     echo "$NO_CONFIG_WORDS"; exit 3
   fi
   WANT="$(printf '%s\n' "$SEEN" | sed -n 's/^M //p' | sort -u)"
