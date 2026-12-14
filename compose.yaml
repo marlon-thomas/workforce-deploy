@@ -746,10 +746,6 @@ services:
       # B.AI): no data processing agreement, fictitious people only. Test appliance only — never
       # set it in production.
       AI_TEST_SERVICES: ${AI_TEST_SERVICES:-false}
-      # People we support is held back from the first release (Workforce issue 255): true offers it.
-      # Left empty, the app follows AI_TEST_SERVICES, so it's off wherever that's off. Don't default
-      # it to false here: that would turn it off on the test appliance too.
-      WORKFORCE_CARE_AVAILABLE: ${WORKFORCE_CARE_AVAILABLE:-}
       # The hosted platform: true hides Server health and the jobs below, whatever they say (Workforce
       # issue 341), because a tenant must not see server details. Each organisation has its own database
       # there (Workforce ADR-0008), so the app can't tell by itself. environments/hosted.env sets it;
