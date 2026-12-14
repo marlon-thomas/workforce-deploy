@@ -49,7 +49,7 @@ ${out}# done fails=x"
 run() { watch_once 0 > "$WORK/out" 2>&1; RC=$?; }
 
 # 1. all green: nothing sent, exit 0, state written
-doctor "OK|database|accepting" "WARN|object storage|mc not ready" "OK|object storage|live" "WARN|off-site backup|none"
+doctor "OK|database|accepting" "WARN|object storage|not yet" "OK|object storage|live" "WARN|off-site backup|none"
 run
 check "green exit" "$RC" 0
 check "green sends nothing" "$(sent_count)" 0

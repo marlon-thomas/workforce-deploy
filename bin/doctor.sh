@@ -253,16 +253,12 @@ db_value() {
 }
 db_has_table() { [ "$(db_value "select to_regclass('$1') is not null" || true)" = t ]; }
 
-# --- storage
-if docker compose exec -T object-storage mc ready local >/dev/null 2>&1; then
-  row "object storage" ok "ready"
+# --- storage: the health check compose.yaml has for it. (`mc ready` was asked first, but its setting for "local" has no
+# keys there, so a healthy store got a warning at every run: Workforce issue 69.)
+if docker compose exec -T object-storage curl -fsS http://localhost:9000/minio/health/live >/dev/null 2>&1; then
+  row "object storage" ok "health endpoint live"
 else
-  row "object storage" warn "mc not ready (checking port instead)";
-  if docker compose exec -T object-storage curl -fsS http://localhost:9000/minio/health/live >/dev/null 2>&1; then
-    row "object storage" ok "health endpoint live"
-  else
-    row "object storage" fail "unreachable"
-  fi
+  row "object storage" fail "unreachable"
 fi
 
 # --- the application can read its secrets (it runs unprivileged; a 0600 file silently switches a

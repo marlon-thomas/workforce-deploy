@@ -66,7 +66,7 @@ hw_log() { # hw_log <message> — one line to the log (rotated at 1 MB) and to s
 
 # ------------------------------------------------------------------ reading doctor's output
 # parse_rows — doctor --plain output on stdin; prints one STATUS<TAB>check<TAB>detail per check,
-# the last row of a check winning (doctor prints "object storage" WARN then OK when it falls back).
+# the last row of a check winning, if a doctor.sh ever prints two.
 # Output that never reached doctor's '# done' line becomes a FAIL "health check" row.
 parse_rows() {
   awk -F'\t' '

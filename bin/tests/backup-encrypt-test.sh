@@ -47,6 +47,8 @@ case "$*" in
     if [ -f "$FAKE_SENT/container-down" ]; then echo 'service "backup" is not running' >&2; exit 1; fi
     while [ "$1" != backup ]; do shift; done; shift
     cd "$FAKE_BUNDLE" && RSYNC_BIN="" exec "$@" ;;
+  *"object-storage mc ready"*) [ ! -f "$FAKE_SENT/mc-not-ready" ]; exit ;;
+  *"object-storage curl"*) [ ! -f "$FAKE_SENT/storage-down" ]; exit ;;
   *"s3 ls"*) cat "$FAKE_SENT/s3-listing" 2>/dev/null ;;
   *get-object*) if [ -f "$FAKE_SENT/s3-unreadable" ]; then exit 1; fi; cat "$FAKE_SENT/s3-object" ;;
   *"s3 cp -"*)
@@ -124,8 +126,8 @@ ENV
   : > "$FAKE_CALLS"; : > "$FAKE_RESTORES"
 }
 run_backup() { ( cd "$B" && bash ./bin/backup.sh "$@" ) > "$WORK/out" 2>&1; }
-doctor_row() { # doctor_row [args] — the off-site row from --plain
-  ( cd "$B" && bash ./bin/doctor.sh --plain --smoke "$@" 2>/dev/null ) | awk -F'\t' '$2 == "off-site backup" { print $1 "|" $3 }'
+doctor_row() { # [ROW_NAME=…] doctor_row [args] — the off-site row from --plain, or all of that name
+  ( cd "$B" && bash ./bin/doctor.sh --plain --smoke "$@" 2>/dev/null ) | awk -F'\t' -v name="${ROW_NAME:-off-site backup}" '$2 == name { print $1 "|" $3 }'
 }
 nothing_sent() { # nothing_sent <label>
   lacks "$1: rsync not run" "$(cat "$FAKE_CALLS")" "rsync "
@@ -300,6 +302,14 @@ contains "doctor, a good test copy clears it" "$(doctor_row)" "OK|configured (S3
 find "$B/backups" -maxdepth 1 -name cron.log -delete
 set_env "" ""
 contains "doctor, no target: still a WARN" "$(doctor_row)" "WARN|no BACKUP_TARGET"
+
+# --- 5b. the doctor's row for the file store (Workforce issue 69): its health endpoint, asked once; a healthy one has no
+# warning, even where `mc ready` doesn't answer
+: > "$FAKE_SENT/mc-not-ready"
+check "doctor, a healthy file store: one row, OK" "$(ROW_NAME="object storage" doctor_row)" "OK|health endpoint live"
+: > "$FAKE_SENT/storage-down"
+check "doctor, a file store that doesn't answer: one row, FAIL" "$(ROW_NAME="object storage" doctor_row)" "FAIL|unreachable"
+rm -f "$FAKE_SENT/mc-not-ready" "$FAKE_SENT/storage-down"
 
 # --- what follows needs real encryption
 if [ -z "$REAL_AGE" ] || [ -z "$REAL_KEYGEN" ]; then
