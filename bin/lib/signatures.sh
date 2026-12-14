@@ -73,15 +73,34 @@ cosign_run() {
     -e HOME=/tmp -e DOCKER_CONFIG=/auth "${mounts[@]}" "$COSIGN_IMAGE" "$@" </dev/null
 }
 
-# last_line — the last non-empty line of stdin, for a one-line reason.
-last_line() { awk 'NF { l = $0 } END { print l }'; }
+# last_line — the last non-empty line of stdin, for a one-line reason (docker's own "Run 'docker run --help'…" isn't one).
+last_line() { awk 'NF && !/docker run --help/ { l = $0 } END { print l }'; }
+
+# registry_login_refused FILE — do those errors, cosign's or docker's, say the registry refused this server's login?
+# ghcr.io says "DENIED: denied" to a token that has expired or been revoked, and "UNAUTHORIZED: authentication
+# required" to none. Docker's "permission denied" about its own socket is something else.
+registry_login_refused() {
+  awk '{ l = tolower($0) }
+       l !~ /permission denied/ && l ~ /denied|unauthorized|authentication required|no basic auth credentials/ { found = 1 }
+       END { exit !found }' "$1"
+}
+
+# registry_login_hint — the way out of that, for whoever runs the update or the install (Workforce issue 160).
+registry_login_hint() {
+  echo "     The registry refused this server's login: its stored GitHub token has expired or lacks read:packages. As ${SERVICE_USER:-workforce_app_sa} run:  docker login ghcr.io -u <github-user>  with a new token, then try again (RUNBOOK.md, \"Replacing the GitHub token\")."
+}
 
 # release_digest REPOSITORY VERSION — the digest the tag names now (sha256:...), resolved once.
 release_digest() {
   local out err ref d
   err="$(mktemp)"
   if ! out="$(cosign_run triangulate --type digest "$1:$2" 2>"$err")"; then
-    echo "Could not find $1:$2 in the registry: $(last_line < "$err")" >&2
+    if registry_login_refused "$err"; then
+      echo "Could not look up $1:$2: $(last_line < "$err")" >&2
+      registry_login_hint >&2
+    else
+      echo "Could not find $1:$2 in the registry: $(last_line < "$err")" >&2
+    fi
     rm -f "$err"; return 1
   fi
   rm -f "$err"
@@ -94,12 +113,18 @@ release_digest() {
   printf '%s\n' "$d"
 }
 
-# verify_release_signature REPOSITORY@DIGEST — the release key signed exactly that digest.
+# verify_release_signature REPOSITORY@DIGEST — the release key signed exactly that digest. Refused as well when the
+# registry wouldn't let this server look, in words of its own: that says nothing about the signature.
 verify_release_signature() {
   local err
   err="$(mktemp)"
   if ! cosign_run verify --key /release/cosign.pub --insecure-ignore-tlog=true "$1" >/dev/null 2>"$err"; then
-    echo "REFUSED: $1 is not signed with the Workforce release key (cosign.pub): $(last_line < "$err")" >&2
+    if registry_login_refused "$err"; then
+      echo "REFUSED: the signature of $1 could not be checked: $(last_line < "$err")" >&2
+      registry_login_hint >&2
+    else
+      echo "REFUSED: $1 is not signed with the Workforce release key (cosign.pub): $(last_line < "$err")" >&2
+    fi
     rm -f "$err"; return 1
   fi
   rm -f "$err"
@@ -134,6 +159,7 @@ verified_pull() {
   err="$(mktemp)"
   if ! docker pull -q "$ref" >/dev/null 2>"$err"; then
     echo "Could not pull $ref: $(last_line < "$err")" >&2
+    if registry_login_refused "$err"; then registry_login_hint >&2; fi
     rm -f "$err"; return 1
   fi
   rm -f "$err"

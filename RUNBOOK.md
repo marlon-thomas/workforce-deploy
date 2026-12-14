@@ -138,6 +138,9 @@ token gets `read:packages` and nothing else, and an expiry date. Before it expir
 2. On the server, as `workforce_app_sa`: `docker login ghcr.io -u <github-user>`, and paste the new token.
 3. On GitHub, delete the old token.
 
+If it has already expired, an update refuses the new version before it changes anything, says the registry refused
+this server's login, and gives the command; so does the installer. Do the same three steps, then run it again.
+
 ### Release signatures
 
 A registry tag can be moved by anyone who can push to the package, so the installer and

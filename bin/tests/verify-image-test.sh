@@ -21,7 +21,8 @@ D="sha256:$(printf '%064d' 0 | tr 0 b)"
 OTHER="sha256:$(printf '%064d' 0 | tr 0 c)"
 
 # The fake docker: FAKE_RESOLVE is what triangulate prints (empty = the tag isn't there), FAKE_VERIFY its exit
-# status, FAKE_LABEL the pulled image's version label. Every call is logged, one per line.
+# status, FAKE_LABEL the pulled image's version label. FAKE_REFUSED is what resolve, verify or pull (FAKE_REFUSED_AT)
+# says instead, failing. Every call is logged, one per line.
 cat > "$WORK/fakebin/docker" <<'FAKE'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_LOG"
@@ -31,14 +32,18 @@ case "$1" in
     args=" $* "
     case "$args" in
       *" triangulate "*)
+        [ "${FAKE_REFUSED_AT:-}" != resolve ] || { printf '%s\n' "$FAKE_REFUSED" >&2; exit 1; }
         [ -n "${FAKE_RESOLVE:-}" ] || { echo "Error: MANIFEST_UNKNOWN: manifest unknown" >&2; exit 1; }
         echo "$FAKE_RESOLVE" ;;
       *" verify "*)
+        [ "${FAKE_REFUSED_AT:-}" != verify ] || { printf '%s\n' "$FAKE_REFUSED" >&2; exit 1; }
         [ "${FAKE_VERIFY:-0}" = 0 ] || { echo "Error: no matching signatures: invalid signature when validating ASN.1 encoded signature" >&2; exit 1; }
         echo '[{"critical":{}}]' ;;
       *) exit 9 ;;
     esac ;;
-  pull) [ "${FAKE_PULL:-0}" = 0 ] || { echo "Error response from daemon: denied" >&2; exit 1; } ;;
+  pull)
+    [ "${FAKE_REFUSED_AT:-}" != pull ] || { printf '%s\n' "$FAKE_REFUSED" >&2; exit 1; }
+    [ "${FAKE_PULL:-0}" = 0 ] || { echo "Error response from daemon: denied" >&2; exit 1; } ;;
   image) [ -n "${FAKE_LABEL+x}" ] || exit 1; echo "$FAKE_LABEL" ;;
   *) exit 9 ;;
 esac
@@ -106,6 +111,45 @@ FAKE_RESOLVE="" refused "the tag isn't there" "Could not find $REPO:1.2.3"
 FAKE_RESOLVE="ghcr.io/example/elsewhere@$D" refused "resolved to another repository" "no usable digest"
 FAKE_RESOLVE="$REPO@sha256:short" refused "resolved to no digest" "no usable digest"
 FAKE_RESOLVE="$REPO:1.2.3" refused "resolved to a tag" "no usable digest"
+
+# --- the registry refuses this server's login (Workforce issue 160): still refused, with the way out, and never
+# "not signed" or "not there", which nobody could have checked. The words are the pinned cosign's and docker's own.
+HINT="docker login ghcr.io -u <github-user>"
+URL="https://ghcr.io/token?scope=repository%3Aexample%2Fworkforce-suite%3Apull&service=ghcr.io"
+EXPIRED="Error: GET $URL: DENIED: denied
+error during command execution: GET $URL: DENIED: denied"
+NO_LOGIN="WARNING: Skipping tlog verification is an insecure practice that lacks transparency and auditability verification for the signature.
+error during command execution: GET $URL: UNAUTHORIZED: authentication required"
+# The stored login is sent for cosign's own public image too, so that pull can be the one refused.
+COSIGN_PULL="Unable to find image 'ghcr.io/sigstore/cosign/cosign:v3' locally
+docker: Error response from daemon: error from registry: denied
+
+Run 'docker run --help' for more information"
+export FAKE_REFUSED FAKE_REFUSED_AT
+for FAKE_REFUSED in "$EXPIRED" "$NO_LOGIN" "$COSIGN_PULL"; do
+  FAKE_REFUSED_AT=resolve FAKE_RESOLVE="$REPO@$D" refused "login refused, finding the version" "$HINT"
+  lacks "login refused, finding the version: not called missing" "$(cat "$WORK/err")" "Could not find"
+  contains "login refused, finding the version: the registry's reason too" "$(head -1 "$WORK/err" | tr '[:upper:]' '[:lower:]')" "$(grep -oiE 'denied|unauthorized' <<<"$FAKE_REFUSED" | head -1 | tr '[:upper:]' '[:lower:]')"
+  FAKE_REFUSED_AT=verify FAKE_RESOLVE="$REPO@$D" refused "login refused, checking the signature" "$HINT"
+  contains "login refused, checking the signature: that is what it says" "$(cat "$WORK/err")" "could not be checked"
+  lacks "login refused, checking the signature: not called unsigned" "$(cat "$WORK/err")" "not signed"
+done
+contains "login refused: whose login, and where to read more" "$(cat "$WORK/err")" "As workforce_app_sa run:"
+contains "login refused: the runbook's section" "$(cat "$WORK/err")" "Replacing the GitHub token"
+check "the runbook has that section" "$(grep -c '^### Replacing the GitHub token$' "$HERE/../../RUNBOOK.md")" 1
+FAKE_REFUSED="Error response from daemon: error from registry: denied"
+got="$(FAKE_REFUSED_AT=pull FAKE_RESOLVE="$REPO@$D" FAKE_LABEL=1.2.3 verified_pull "$REPO" 1.2.3 2>"$WORK/err")"; rc=$?
+check "login refused, pulling: refused" "$rc:$got" "1:"
+contains "login refused, pulling: the way out" "$(cat "$WORK/err")" "$HINT"
+# Not the login: no such hint, and the reason as it was.
+FAKE_REFUSED="docker: permission denied while trying to connect to the Docker daemon socket"
+FAKE_REFUSED_AT=resolve refused "Docker's socket is closed to this user" "permission denied while trying"
+lacks "Docker's socket: no word of a token" "$(cat "$WORK/err")" "docker login"
+FAKE_REFUSED_AT="" FAKE_RESOLVE="" refused "no such version" "Could not find $REPO:1.2.3 in the registry"
+lacks "no such version: no word of a token" "$(cat "$WORK/err")" "docker login"
+FAKE_REFUSED_AT="" FAKE_RESOLVE="$REPO@$D" FAKE_VERIFY=1 refused "a wrong signature" "is not signed with the Workforce release key"
+lacks "a wrong signature: no word of a token" "$(cat "$WORK/err")" "docker login"
+FAKE_REFUSED_AT=""
 
 # --- verified_pull: the digest is pulled, and the image must say it is that version
 : > "$FAKE_LOG"

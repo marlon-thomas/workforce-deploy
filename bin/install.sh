@@ -269,9 +269,7 @@ preflight_and_pull() {
   # once, the release key must have signed exactly that digest, and only the digest is pulled and run.
   say "Checking that ${APP_VERSION} is signed with the Workforce release key…"
   APP_REF="$(verified_image "${API_IMAGE}" "${APP_VERSION}")" \
-    || fail "${APP_VERSION} is refused: the reason is just above. No Workforce image was pulled or started.
-     If the registry refused the login, the stored GitHub token has expired or lacks read:packages:
-     docker login ghcr.io -u <github-user>   (fresh read:packages token), then re-run me."
+    || fail "${APP_VERSION} is refused: the reason is just above. No Workforce image was pulled or started."
   echo "     signed: ${APP_REF}"
   say "Fetching the application image by that digest (retries automatically on network resets)…"
   PULL_ERR=""
