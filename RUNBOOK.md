@@ -926,6 +926,37 @@ To go back instead, read `authentik_version` from the `pre-authentik-upgrade` ba
 then run `./bin/upgrade-authentik.sh --hold <that version>` and `./bin/restore.sh <that backup>`.
 `restore.sh` refuses a sign-in database from a different authentik version.
 
+## Updating PostgreSQL
+
+Both databases (the application's, with staff mail's in it, and the sign-in server's) and the one-shots that work on them
+run one PostgreSQL, pinned in `compose.yaml`. The version after 0.2.133 moved it from 16.4 to 16.16.
+
+**On a server there is nothing to do.** `./bin/update.sh` makes its backup first, then restarts both databases on the new
+version (pages can fail to load for about half a minute). A minor version (16.4 to 16.16) opens the files as they are, and the
+earlier one opens them again if you go back to the bundle of before. Backups made on either restore on the new one.
+
+PostgreSQL's notes for 16.5 to 16.16 ask some installations to build certain indexes again. The application's and the
+sign-in server's databases have none of those. Staff mail's search does: if a search in the mailbox misses a message that is
+there, or finds one that doesn't match, build its indexes again (safe to run again; mail waits until it is done):
+
+```bash
+docker compose exec postgres sh -c 'reindexdb -U "$POSTGRES_USER" -d stalwart'
+```
+
+To move the pin (whoever maintains this bundle):
+
+1. Take the newest 16.x from <https://www.postgresql.org/support/versioning/>, and read "Migration to Version" in the
+   release notes of every version in between: they say when an index has to be built again.
+2. Put `postgres:16.<minor>-bookworm@sha256:<digest>` at every PostgreSQL in `compose.yaml` (the digest:
+   `docker buildx imagetools inspect postgres:16.<minor>-bookworm`), and regenerate `images.lock` (`bin/images-lock.py`).
+   **Keep `-bookworm`.** The tag without it is built on a newer Debian, which sorts text in another order than the one
+   existing indexes were built in: searches and unique rules would miss rows until every index on text is built again,
+   and a restore couldn't create its database at all.
+   `bin/ci-validate.sh` refuses any other tag, and any other major version, which needs a migration of its own.
+3. Run `./bin/tests/postgres-update-e2e.sh` (databases made by 16.4 opened by the new version, a backup and a restore, and
+   back again), `./bin/tests/health-db-role-e2e.sh`, `./bin/tests/reset-admin-e2e.sh`, `./bin/tests/authentik-brand-e2e.sh`
+   and `./bin/tests/authentik-lock-e2e.sh`.
+
 ## Restore drill (deployment-spec D-DEP9)
 
 Prove a backup restores — on an operator machine with Incus, never on the

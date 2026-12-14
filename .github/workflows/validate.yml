@@ -50,6 +50,10 @@ jobs:
       # against a real registry with the pinned cosign. Neither is in ci-validate.sh, which needs no Docker.
       - name: The health watch's database role end to end (real PostgreSQL)
         run: ./bin/tests/health-db-role-e2e.sh
+      # Workforce issue 525: databases made by the PostgreSQL the bundles had before open on compose.yaml's, with a backup,
+      # a restore, and the way back.
+      - name: A PostgreSQL update on an installation with data, end to end
+        run: ./bin/tests/postgres-update-e2e.sh
       # Workforce issue 493: after an emergency reset of 'admin', its sessions in the app are ended by reset-admin.sh.
       - name: The emergency admin reset ends its Workforce sessions, end to end (real PostgreSQL)
         run: ./bin/tests/reset-admin-e2e.sh

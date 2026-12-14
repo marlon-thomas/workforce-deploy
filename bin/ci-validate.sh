@@ -120,10 +120,12 @@ ENV
       bad "compose config: $label"
     fi
   done
-  # As compose resolves them, every profile on: both databases have time for a first set-up (Workforce issue 624), the
-  # app always gets a request limit it can read, and the development overlay publishes on this machine alone (issue 536).
+  # As compose resolves them, every profile on: both databases have time for a first set-up (Workforce issue 624), one
+  # PostgreSQL runs everywhere and on the same Debian as ever (issue 525), the app always gets a request limit it can
+  # read, and the development overlay publishes on this machine alone (issue 536).
   if python3 -I - "$TMP/resolved.json" "$TMP/resolved-compose.dev.yaml.json" <<'PY'; then
 import json
+import re
 import sys
 
 base, dev = (json.load(open(p, encoding="utf-8"))["services"] for p in sys.argv[1:3])
@@ -142,6 +144,20 @@ for name in ("postgres", "authentik-postgres"):
         bad(f"{name}: the health check's start_period is {check.get('start_period')}, not 120s")
     if "start_interval" in check:
         bad(f"{name}: start_interval stops Compose on Docker before 25")
+# Workforce issue 525. Both databases and their one-shots (pg_dump, psql) run one and the same PostgreSQL. Its tag says
+# -bookworm: the plain one has moved to a newer Debian, which sorts text in another order than the indexes of every
+# database already out there were built in, so rows would go missing until each index is built again. And it is a 16: the
+# next major version doesn't open a 16's files at all. RUNBOOK, "Updating PostgreSQL".
+postgres = {}
+for label, services in (("compose.yaml", base), ("compose.dev.yaml", dev)):
+    for name, service in services.items():
+        if re.match(r"(docker\.io/)?(library/)?postgres[:@]", service.get("image", "")):
+            postgres.setdefault(service["image"], []).append(f"{label}: {name}")
+if len(postgres) != 1:
+    bad(f"not one PostgreSQL but {len(postgres)}: {postgres}")
+for image, where in postgres.items():
+    if not re.fullmatch(r"postgres:16\.[0-9]+-bookworm@sha256:[0-9a-f]{64}", image):
+        bad(f"{', '.join(where)}: {image} isn't postgres:16.<minor>-bookworm by digest")
 limit = base["api"]["environment"].get("WORKFORCE_MAX_BODY_BYTES")
 if limit != "1048576":
     bad(f"api: WORKFORCE_MAX_BODY_BYTES is {limit!r} when nothing sets it, not the app's own 1048576")
@@ -161,7 +177,7 @@ if not opened:
     bad("compose.dev.yaml publishes no port: this check has nothing to look at")
 sys.exit(1 if failed else 0)
 PY
-    echo "ok   databases' first set-up time, the app's request limit, development ports on 127.0.0.1 alone"
+    echo "ok   databases' first set-up time and their one PostgreSQL 16 on bookworm, the app's request limit, development ports on 127.0.0.1 alone"
   else
     bad "a compose setting (above)"
   fi
