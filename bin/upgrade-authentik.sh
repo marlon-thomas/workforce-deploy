@@ -167,7 +167,7 @@ fi
 
 say "authentik ladder: $CURRENT -> ${STEPS[*]}"
 say "Backing up BEFORE anything (authentik does not support downgrades)…"
-./bin/backup.sh --tag pre-authentik-upgrade || fail "backup failed — upgrade aborted, nothing touched."
+backup_before_change pre-authentik-upgrade || fail "backup failed — upgrade aborted, nothing touched."
 
 for VER in "${STEPS[@]}"; do
   say "Step: $CURRENT -> $VER"

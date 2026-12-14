@@ -437,6 +437,41 @@ health_db_client() {
   fi
 }
 
+# ------------------------------------------------------------------ the backup before a change
+# backup_before_change TAG — the tagged backup an update, an authentik upgrade or an uninstall starts with (Workforce
+# issue 161). Those run on the host, which has no rsync (nothing is installed there for us), so with an rsync target
+# the off-site copy always failed. Then the archive is made here and the backup container, which has rsync, sends it
+# with the nightly run's own code. An S3 target, or a host that has rsync, is backup.sh's as before. Non-zero only
+# when there is no archive: an off-site copy that fails, or can't be tried, is said and nothing stops for it.
+rsync_here() { command -v "${RSYNC_BIN:-rsync}" >/dev/null 2>&1; }
+backup_before_change() {
+  local rc=0
+  case "${BACKUP_TARGET:-}" in
+    s3://*) ;;
+    *:*)
+      if ! rsync_here; then
+        ./bin/backup.sh --tag "$1" --local-only || return 1
+        echo "Sending it off-site from the backup container (this server has no rsync of its own)…"
+        # Into the nightly's log as well, from in there, where it is always writable: doctor.sh and the health watch
+        # read the off-site result from it.
+        docker compose exec -T -w /opt/workforce-deploy backup \
+          bash -o pipefail -c './bin/backup.sh --offsite-only 2>&1 | tee -a backups/cron.log' </dev/null || rc=$?
+        case "$rc" in
+          0) return 0 ;;
+          3|75) ;;   # backup.sh said why: the copy failed, or another backup is running
+          *) # It is down, or stopped before it could log a result of its own.
+            { printf '%s\n' "Testing the off-site copy from $(basename "$0")…" \
+                "Off-site copy failed — the backup container didn't send it (exit ${rc})." \
+                "Off-site copy test finished." >> backups/cron.log; } 2>/dev/null || true
+            echo "The backup container didn't send it (exit ${rc}): docker compose ps backup says whether it runs." ;;
+        esac
+        echo "So this backup is on this server only, for now: carrying on without the off-site copy."
+        return 0
+      fi ;;
+  esac
+  ./bin/backup.sh --tag "$1"
+}
+
 # ------------------------------------------------------------------ the backup's status, for the health watch
 # Under the controller the health job can't list backups/ (Workforce PR 438), so bin/backup.sh leaves what it last
 # did in backup-status/last.json (the backup job's folder, which the health job may read), one line:

@@ -19,7 +19,9 @@
 # a server from. tar stops at the end of the first, so everything that reads an archive sees only
 # the data. RUNBOOK, "Off-site backup targets" and "Recovering onto a new server".
 #
-#   ./bin/backup.sh [--tag NAME]     make an archive, copy it off-site, apply retention
+#   ./bin/backup.sh [--tag NAME] [--local-only]
+#                                    make an archive, copy it off-site (not with --local-only: the caller sends it,
+#                                    common.sh backup_before_change), apply retention
 #   ./bin/backup.sh --offsite-only   copy the newest archive off-site by the same code and say whether
 #                                    that worked. Exit 3 it failed, 4 no target set, 5 no archive yet
 #   ./bin/backup.sh --verify-key <key file, or - to paste it> [<a copy fetched from the target>]
@@ -30,9 +32,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-TAG=""; OFFSITE_ONLY=0; VERIFY_KEY=""; VERIFY_COPY=""
+TAG=""; OFFSITE_ONLY=0; LOCAL_ONLY=0; VERIFY_KEY=""; VERIFY_COPY=""
+if [ "${1:-}" = --tag ]; then TAG="-${2}"; shift 2; fi
 case "${1:-}" in
-  --tag) TAG="-${2}"; shift 2 ;;
+  --local-only) LOCAL_ONLY=1; shift ;;
   --offsite-only) OFFSITE_ONLY=1; shift ;;
   --verify-key)
     VERIFY_KEY="${2:-}"; VERIFY_COPY="${3:-}"
@@ -402,7 +405,7 @@ fi
 
 # --- off-site (optional) -----------------------------------------------------
 # A failed copy is reported and the local archive stands: this isn't a failed backup.
-if [ -n "${BACKUP_TARGET:-}" ]; then
+if [ -n "${BACKUP_TARGET:-}" ] && [ "$LOCAL_ONLY" -eq 0 ]; then
   OFFSITE_RC=0; offsite_copy "$OUT" || OFFSITE_RC=1
   backup_status_offsite "$OFFSITE_RC"
 fi

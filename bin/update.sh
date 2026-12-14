@@ -143,7 +143,7 @@ secret_modes   # existing installs: secrets created 0600 were unreadable to the 
 pin_gateway_image   # a .env naming stock caddy, or another build of our gateway, gets this bundle's pin (common.sh)
 
 say "Backing up before touching anything…"
-./bin/backup.sh --tag pre-update || fail "Backup failed — update aborted (nothing was changed)."
+backup_before_change pre-update || fail "Backup failed — update aborted (nothing was changed)."
 
 # authentik cannot skip versions: when this bundle pins a newer authentik than the box runs,
 # walk the ladder up to it now (it takes its own backup), before anything starts the pin directly.

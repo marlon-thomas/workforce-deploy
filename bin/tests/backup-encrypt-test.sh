@@ -42,6 +42,11 @@ case "$*" in
   *"compose run"*init*) tar -C "$FAKE_EV" -cf - . ;;
   *"compose stop"*) printf 'stop\n' >> "$FAKE_RESTORES" ;;
   *"compose cp"*) exit 1 ;;
+  # The backup container: the same bundle, with the rsync that a host without one lacks.
+  *"compose exec -T -w /opt/workforce-deploy backup "*)
+    if [ -f "$FAKE_SENT/container-down" ]; then echo 'service "backup" is not running' >&2; exit 1; fi
+    while [ "$1" != backup ]; do shift; done; shift
+    cd "$FAKE_BUNDLE" && RSYNC_BIN="" exec "$@" ;;
   *"s3 ls"*) cat "$FAKE_SENT/s3-listing" 2>/dev/null ;;
   *get-object*) if [ -f "$FAKE_SENT/s3-unreadable" ]; then exit 1; fi; cat "$FAKE_SENT/s3-object" ;;
   *"s3 cp -"*)
@@ -71,6 +76,8 @@ SH
 cat > "$FAKE/rsync" <<'SH'
 #!/usr/bin/env bash
 printf 'rsync %s\n' "$*" >> "$FAKE_CALLS"
+# RSYNC_BIN names one that isn't there: a host without rsync, so running it anyway fails as it would there.
+[ -z "${RSYNC_BIN:-}" ] || { echo "rsync: command not found" >&2; exit 127; }
 if [ -f "$FAKE_SENT/rsync-fails" ]; then exit 1; fi
 for a in "$@"; do case "$a" in -*) ;; *) if [ -f "$a" ]; then cp "$a" "$FAKE_SENT/rsync-$(basename "$a")"; fi ;; esac; done
 exit 0
@@ -86,7 +93,7 @@ chmod +x "$FAKE/docker" "$FAKE/rsync" "$FAKE/age" "$FAKE/tar"
 
 export PATH="$FAKE:$PATH"
 export DOCKER_HOST="unix://$WORK/no-such.sock" FAKE_CALLS="$WORK/calls" FAKE_SENT="$SENT" FAKE_EV="$WORK/ev" \
-       FAKE_MARK="$PLAIN_MARK" FAKE_RESTORES="$WORK/restores"
+       FAKE_MARK="$PLAIN_MARK" FAKE_RESTORES="$WORK/restores" FAKE_BUNDLE="$B"
 : > "$FAKE_CALLS"; : > "$FAKE_RESTORES"
 
 # With a real age, always a real key pair, made for this run. Without one, a well-formed public key.
@@ -117,6 +124,9 @@ ENV
   : > "$FAKE_CALLS"; : > "$FAKE_RESTORES"
 }
 run_backup() { ( cd "$B" && bash ./bin/backup.sh "$@" ) > "$WORK/out" 2>&1; }
+doctor_row() { # doctor_row [args] — the off-site row from --plain
+  ( cd "$B" && bash ./bin/doctor.sh --plain --smoke "$@" 2>/dev/null ) | awk -F'\t' '$2 == "off-site backup" { print $1 "|" $3 }'
+}
 nothing_sent() { # nothing_sent <label>
   lacks "$1: rsync not run" "$(cat "$FAKE_CALLS")" "rsync "
   lacks "$1: S3 not run" "$(cat "$FAKE_CALLS")" "s3 cp"
@@ -188,6 +198,64 @@ nothing_sent "no target"
 lacks "no target: no complaint" "$(cat "$WORK/out")" "Off-site"
 run_backup --offsite-only; check "no target: the test copy says so" "$?" 4
 
+# --- 4b. the backup an update starts with, on a host without rsync (Workforce issue 161): the archive is made here, and
+# the backup container sends it. Nothing about the off-site copy stops an update; a failed archive does.
+before_change() { # before_change <tag> — as bin/update.sh calls it
+  ( cd "$B" && set -euo pipefail && . ./.env && . ./bin/lib/common.sh \
+      && { backup_before_change "$1" || exit 9; } && echo "THE UPDATE GOES ON" ) > "$WORK/out" 2>&1
+}
+tagged() { find "$B/backups" -maxdepth 1 -name "*-$1.tar.gz" | wc -l | tr -d ' '; }
+offsite_row() { # what the health watch reads from the nightly's log: OK, FAILED or UNKNOWN
+  ( HW_BACKUP_DIR="$B/backups"; under_controller() { return 1; }
+    eval "$(sed -n '/^offsite_last_copy() {/,/^}/p' "$HERE/../healthwatch.sh")"; offsite_last_copy )
+}
+in_container() { grep -c 'compose exec -T -w /opt/workforce-deploy backup ' "$FAKE_CALLS"; }
+for s in update.sh:pre-update upgrade-authentik.sh:pre-authentik-upgrade uninstall.sh:final; do
+  check "${s%%:*} starts with it" "$(grep -c "^backup_before_change ${s#*:} || " "$HERE/../${s%%:*}")" 1
+done
+export RSYNC_BIN=/nonexistent/rsync
+set_env "$RSYNC_T" "$RECIPIENT"; rm -f "$B/backups/cron.log"; touch "$SENT/container-down"
+before_change pre-update; check "no rsync, the container down: the update goes on" "$?:$(tail -n 1 "$WORK/out")" "0:THE UPDATE GOES ON"
+check "no rsync, the container down: the archive is here" "$(tagged pre-update)" 1
+lacks "no rsync, the container down: none of it run on the host" "$(cat "$FAKE_CALLS")" "rsync "
+contains "no rsync, the container down: said in words" "$(cat "$WORK/out")" "on this server only"
+contains "no rsync, the container down: what to look at" "$(cat "$WORK/out")" "docker compose ps backup"
+check "no rsync, the container down: the health watch reads a failed copy" "$(offsite_row)" FAILED
+contains "no rsync, the container down: so does the health check" "$(doctor_row)" "WARN|the last off-site copy failed (rsync)"
+set_env "$RSYNC_T" ""; rm -f "$B/backups/cron.log"
+before_change pre-update; check "no rsync, the copy fails: the update goes on" "$?:$(tail -n 1 "$WORK/out")" "0:THE UPDATE GOES ON"
+check "no rsync, the copy fails: the container was asked once" "$(in_container)" 1
+contains "no rsync, the copy fails: its own reason is shown" "$(cat "$WORK/out")" "Off-site copy failed — nothing was sent"
+contains "no rsync, the copy fails: and logged" "$(cat "$B/backups/cron.log")" "Off-site copy failed — nothing was sent"
+check "no rsync, the copy fails: the health watch reads that" "$(offsite_row)" FAILED
+nothing_sent "no rsync, the copy fails"
+if command -v flock >/dev/null 2>&1; then
+  # Another backup takes the lock between the two steps: what it says in cron.log stands.
+  set_env "$RSYNC_T" "$RECIPIENT"; printf 'Dumping the application database…\nCopying off-site to y…\nRetention applied\n' > "$B/backups/cron.log"
+  cp "$FAKE/docker" "$WORK/docker.real"
+  { head -n 1 "$WORK/docker.real"
+    printf 'case "$*" in *"compose exec -T -w /opt/workforce-deploy backup "*) exec 7>>"$FAKE_BUNDLE/backups/.backup.lock"; flock -n 7 || exit 99 ;; esac\n'
+    tail -n +2 "$WORK/docker.real"; } > "$FAKE/docker"
+  before_change pre-update; check "no rsync, another backup running: the update goes on" "$?:$(tail -n 1 "$WORK/out")" "0:THE UPDATE GOES ON"
+  contains "no rsync, another backup running: said" "$(cat "$WORK/out")" "Another backup is already running."
+  check "no rsync, another backup running: the last result stands" "$(offsite_row)" OK
+  cp "$WORK/docker.real" "$FAKE/docker"
+fi
+set_env "$RSYNC_T" "$RECIPIENT"; mv "$B/backups" "$WORK/backups.aside"; printf 'not a folder' > "$B/backups"
+before_change pre-update; check "no archive: the update stops" "$?" 9
+check "no archive: the container isn't asked to send one" "$(in_container)" 0
+rm -f "$B/backups"; mv "$WORK/backups.aside" "$B/backups"
+set_env "$S3_T" ""
+before_change pre-update; check "no rsync, an S3 target: the update goes on" "$?" 0
+check "no rsync, an S3 target: the host sends it, as before" "$(in_container):$(grep -c 'Off-site copy failed — nothing was sent' "$WORK/out")" "0:1"
+set_env "" ""
+before_change pre-update; check "no rsync, no target: the update goes on" "$?:$(in_container):$(grep -c 'ff-site' "$WORK/out")" "0:0:0"
+unset RSYNC_BIN
+set_env "$RSYNC_T" ""
+before_change pre-update; check "rsync on the host: the update goes on" "$?" 0
+check "rsync on the host: the host sends it, as before" "$(in_container):$(grep -c 'Off-site copy failed — nothing was sent' "$WORK/out")" "0:1"
+rm -f "$B/backups/cron.log"
+
 # --- the local archive never holds the server's settings or secrets, whatever else happens
 set_env "" ""
 run_backup
@@ -199,9 +267,6 @@ check "local archive: no secret anywhere in it" "$(gzip -dc "$LOCAL_ONLY" | grep
 check "local archive: nothing from .env in it" "$(gzip -dc "$LOCAL_ONLY" | grep -c exampleawssecret)" 0
 
 # --- 5. the doctor's row and its --gate (the real doctor.sh; everything it reaches is a fake)
-doctor_row() { # doctor_row [args] — the off-site row from --plain
-  ( cd "$B" && bash ./bin/doctor.sh --plain --smoke "$@" 2>/dev/null ) | awk -F'\t' '$2 == "off-site backup" { print $1 "|" $3 }'
-}
 set_env "$RSYNC_T" ""
 ROW="$(doctor_row)"
 contains "doctor, no recipient: FAIL" "$ROW" "FAIL|nothing is going off-site"
@@ -290,6 +355,20 @@ else
   run_backup --offsite-only; check "rsync fails: the test copy says so" "$?" 3
   check "rsync fails: the encrypted file is gone" "$(send_dir_state)" gone
   find "$SENT" -name rsync-fails -delete
+
+  # The backup an update starts with, from a host without rsync: sent by the backup container, encrypted as ever.
+  set_env "$RSYNC_T" "$RECIPIENT"; rm -f "$B/backups/cron.log"
+  RSYNC_BIN=/nonexistent/rsync before_change pre-update; check "update, no rsync here: goes on" "$?:$(tail -n 1 "$WORK/out")" "0:THE UPDATE GOES ON"
+  check "update, no rsync here: the pre-update backup arrived, encrypted" \
+    "$(head -c 21 "$SENT/rsync-$(basename "$(newest_local)").age" 2>/dev/null):$(newest_local | grep -c -- '-pre-update.tar.gz$')" "age-encryption.org/v1:1"
+  lacks "update, no rsync here: nothing said of a failure" "$(cat "$WORK/out")" "on this server only"
+  check "update, no rsync here: the health watch reads a good copy" "$(offsite_row)" OK
+  # With rsync on the host, or S3, backup.sh sends it itself.
+  set_env "$RSYNC_T" "$RECIPIENT"
+  before_change pre-update; check "update, rsync here: sent from here" "$?:$(in_container):$(find "$SENT" -name 'rsync-*-pre-update.tar.gz.age' | wc -l | tr -d ' ')" "0:0:1"
+  set_env "$S3_T" "$RECIPIENT"
+  RSYNC_BIN=/nonexistent/rsync before_change pre-update; check "update, S3: sent from here" "$?:$(in_container):$(head -c 21 "$SENT/s3-object")" "0:0:age-encryption.org/v1"
+  set_env "$RSYNC_T" "$RECIPIENT"; run_backup; LOCAL="$(newest_local)"; NAME="$(basename "$LOCAL")"; SENT_FILE="$SENT/rsync-$NAME.age"
 
   # An unreadable secret mustn't stop the data leaving, or pass for a good copy.
   touch "$SENT/config-unreadable"

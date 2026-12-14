@@ -17,7 +17,7 @@ echo "This will stop the Workforce system on this machine."
 echo "Data (database, evidence, configuration) is KEPT unless you choose removal below."
 echo ""
 echo "Step 1 — making a final backup…"
-./bin/backup.sh --tag final || echo "Backup failed — continuing, but keep this in mind."
+backup_before_change final || echo "Backup failed — continuing, but keep this in mind."
 
 echo ""
 echo "Step 2 — stopping the system…"

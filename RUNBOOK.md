@@ -725,11 +725,11 @@ what Setup → Server health and the server items in Setup status read:
   341), because a tenant must not see server details. Set
   `WORKFORCE_SERVER_HEALTH_VISIBLE=false` in `.env` and run `docker compose up -d api` to turn the
   page off on a one-organisation server too and have Setup status say only what is configured.
-- **The off-site result** comes from the newest run in `backups/cron.log`: the nightly one, or a backup
-  or off-site test started from the app, which log there too. A copy made by running `./bin/backup.sh`
-  by hand doesn't change it. `encrypted` is true when there's a target and a usable recipient. A target
-  without one sends nothing, so `lastCopy` is then `FAILED` whatever an older run logged, and the
-  `off-site backup` row says why.
+- **The off-site result** comes from the newest run in `backups/cron.log`: the nightly one, a backup or
+  off-site test started from the app, or an rsync copy an update sent from the backup container, which log
+  there too. A copy made by running `./bin/backup.sh` by hand doesn't change it. `encrypted` is true when
+  there's a target and a usable recipient. A target without one sends nothing, so `lastCopy` is then
+  `FAILED` whatever an older run logged, and the `off-site backup` row says why.
 
 ## 7c. Outside uptime check
 
@@ -968,6 +968,10 @@ takes over this server can't read or delete your older backups: in the target ac
 `BACKUP_TARGET=user@host:`; copies land in `/srv/backups/backups/`. Nothing prunes the target, so it keeps growing
 until you remove old copies there. After changing either, use **Test the off-site copy** on Setup → Server
 health (or `./bin/backup.sh --offsite-only`), which sends the newest archive by the same code as the nightly run.
+
+The backup that `./bin/update.sh`, `./bin/upgrade-authentik.sh` and `./bin/uninstall.sh` start with goes off-site too. For an
+rsync target the backup container sends it, since the server itself has no rsync. If that copy fails, the script says so
+and carries on with the backup that is on the server; it stops only when there is no backup at all.
 
 ### Encryption
 
