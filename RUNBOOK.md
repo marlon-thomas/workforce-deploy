@@ -766,9 +766,25 @@ Day to day, from a clone of this repo on the devbox:
 
 ```bash
 python3 bin/deploy_to_test.py --skip-to 5   # converge to test.env:APP_VERSION + verify
-python3 bin/deploy_to_test.py --fresh       # restore snapshot 'clean', then converge
+python3 bin/deploy_to_test.py --fresh       # back to the installed suite (snapshot 'clean'), then converge
+python3 bin/deploy_to_test.py --blank       # wipe the guest (snapshot 'blank'), then install from nothing
 python3 bin/deploy_to_test.py --snapshot    # after a verified run: re-take 'clean'
 ```
+
+**Two snapshots, and they aren't interchangeable** (Workforce issue 612):
+
+| Snapshot | What it holds | Put back by | Made by |
+|---|---|---|---|
+| `blank` | The guest **before any install**: ssh and a fixed address; no suite, no Tailscale | `--blank`: STEP 4 really installs and asks its questions. Use it to test a fresh install | You, once, by hand (step 6 below). The script never replaces or deletes it |
+| `clean` | The suite **installed and verified** | `--fresh`: STEP 4 finds the suite and installs nothing. Use it to get back to a good state quickly | `--snapshot`, after a good run; each time replaces the one before |
+
+`--blank` wipes the guest: its databases, files, mail, settings and passwords are gone for good. So it names the
+guest and goes on only when you type that name, and it stops, with nothing changed, if test.env names any guest but
+`workforce-test` in project `appliance`, if the suite on it isn't the test environment's, or if there is no `blank`
+snapshot. It signs the guest out of Tailscale first, because the blank guest joins as a new device: have a login or
+an auth key ready for STEP 3, and remove the old device in Tailscale's admin page if it is still listed. The `clean`
+snapshot holds that old device, so a later `--fresh` asks for a login too, until you take `clean` again. If a later
+step stops, fix it and run again **without** `--blank`.
 
 Incus access: `incus-admin` membership or passwordless `sudo incus` (the
 restricted `incus` group only sees its own per-user project). The deployer never
@@ -813,8 +829,18 @@ address in the bridge's network and `<bridge-ip>` the bridge's own address
    systemctl restart systemd-networkd
    ip -4 addr show eth0          # shows <guest-ip>
    ```
-3. Host NAT for the bridge, persisted as `incus-nat.service` (MASQUERADE +
-   FORWARD accepts — ufw's FORWARD drop otherwise blocks guest egress).
+3. The guest's way out to the internet: Incus's own NAT on the bridge, `ipv4.nat=true`. Check it, and turn it
+   on if it says anything else:
+
+   ```bash
+   sudo incus network get testbr0 ipv4.nat --project appliance        # true
+   sudo incus network set testbr0 ipv4.nat=true --project appliance
+   ```
+
+   Incus keeps the setting and applies it again after a restart, so no service or script of our own is needed (an
+   earlier version of this step had one, `incus-nat.service`; Workforce issue 613). If the NAT is on and the guest
+   still has no internet, look at the devbox's firewall next: ufw can drop what the guest sends through the host
+   (`sudo ufw status verbose`, "routed"), and `sudo ufw route allow in on testbr0` lets it through.
 4. Guest DNS: the two `DNS=` lines in step 2. systemd-resolved passes them on, so
    `/etc/resolv.conf` stays as Ubuntu ships it. (The first container had a hand-written
    `/etc/resolv.conf` with the same two servers, the systemd-resolved symlink removed; either works.)
@@ -823,7 +849,15 @@ address in the bridge's network and `<bridge-ip>` the bridge's own address
    host key via `incus exec`). Ubuntu 24.04 starts ssh from `ssh.socket`, so
    `systemctl is-active ssh` says `inactive` even though port 22 is listening:
    `systemctl is-active ssh.socket` or `ss -tln | grep ':22 '` shows it is.
-6. `python3 bin/deploy_to_test.py` — Tailscale + DuckDNS, the interactive
+6. The `blank` snapshot, **now**, before the first deploy puts Tailscale or the suite on the guest:
+
+   ```bash
+   sudo incus exec workforce-test --project appliance -- ls /opt/workforce-deploy   # No such file or directory
+   sudo incus snapshot create workforce-test blank --project appliance
+   ```
+
+   It is what `--blank` goes back to, so take it again by hand whenever steps 1 to 5 change.
+7. `python3 bin/deploy_to_test.py` — Tailscale + DuckDNS, the interactive
    install, converge, verify — then `--snapshot` for the `clean` baseline.
 
 ## Cutting a production release

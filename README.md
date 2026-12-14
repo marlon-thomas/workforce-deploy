@@ -38,9 +38,11 @@ the devbox VPS has no `/dev/kvm`, so there are no Vagrant/libvirt VMs):**
 bin/gen-test-ca.sh test               # once per machine (prints the trust-import line)
 python3 bin/deploy_to_test.py         # appliance → Tailscale/DuckDNS → install if needed → converge + verify
 python3 bin/deploy_to_test.py --skip-to 5   # day-to-day: converge to environments/test.env:APP_VERSION
-python3 bin/deploy_to_test.py --fresh       # reset to snapshot 'clean', then converge
+python3 bin/deploy_to_test.py --fresh       # back to the installed, verified suite (snapshot 'clean'), then converge
+python3 bin/deploy_to_test.py --blank       # WIPE the guest (snapshot 'blank', no suite) and install from nothing; asks first
 ```
-The container itself is created once by hand (RUNBOOK.md, "Test appliance (Incus)").
+Only `--blank` tests a fresh install: `--fresh` finds the suite already there and installs nothing.
+The container itself is created once by hand, and its `blank` snapshot with it (RUNBOOK.md, "Test appliance (Incus)").
 Then browse `https://workforce-test.duckdns.org` (sign-in served at
 `…-auth.duckdns.org`); the first account to sign in creates the organisation
 through the first-run wizard and becomes its administrator.
@@ -373,9 +375,10 @@ in the source repo). Off until switched on:
 
 ## If a deploy says "the guest has no outbound internet"
 
-STEP 2 probes HTTPS from inside the container. The known devbox cause is the
-host NAT for the Incus bridge (`10.230.4.0/24`): ufw's FORWARD drop swallows
-guest traffic unless `incus-nat.service` (MASQUERADE + FORWARD accepts) is
-active — the deployer restarts it once via sudo and re-probes. Otherwise it
-prints the guest's address, routes and resolver: guest DNS must be
-1.1.1.1/8.8.8.8 (RUNBOOK.md, "Test appliance (Incus)").
+STEP 2 probes HTTPS from inside the container. The guest's way out is Incus's own
+NAT on its bridge, so the deployer reads that setting (`ipv4.nat`, which must be
+`true`) and says which command turns it on if it's off; it never changes it, or
+anything else on the devbox's network. With the NAT on, look at the devbox's
+firewall next (ufw can drop the guest's forwarded traffic), then at what it prints
+of the guest's address, routes and resolver: guest DNS must be 1.1.1.1/8.8.8.8
+(RUNBOOK.md, "Test appliance (Incus)", steps 2 to 4).

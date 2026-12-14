@@ -9,9 +9,9 @@ Incus is the ONLY supported test platform. The devbox is a VPS without
 
   STEP 0  host prerequisites (read-only checks; the only sudo it may run is
           the one-time trust import of the private test CA)
-  STEP 1  the appliance exists and is running   (--fresh: restore snapshot
-          'clean' first — the installed, verified baseline)
-  STEP 2  the guest has outbound internet       (HTTPS probe; host NAT check)
+  STEP 1  the appliance exists and is running   (--fresh or --blank: restore a
+          snapshot first, see below)
+  STEP 2  the guest has outbound internet       (HTTPS probe; the bridge's NAT)
   STEP 3  Tailscale + DuckDNS                   (guest on the tailnet, both
           test names pointing at its tailnet IP — before any install, because
           the installer's OIDC discovery goes through the public hostname)
@@ -30,12 +30,22 @@ Usage (on the devbox, from a clone of this repo):
   python3 bin/deploy_to_test.py                 # full journey (idempotent)
   python3 bin/deploy_to_test.py --check-only    # STEP 0 only
   python3 bin/deploy_to_test.py --skip-to 5     # just converge + verify
-  python3 bin/deploy_to_test.py --fresh         # reset to snapshot 'clean', then converge
+  python3 bin/deploy_to_test.py --fresh         # back to the installed suite (snapshot 'clean'), then converge
+  python3 bin/deploy_to_test.py --blank         # wipe the guest (snapshot 'blank'), then install from nothing
   python3 bin/deploy_to_test.py --snapshot      # after a verified run: re-take 'clean'
+
+The two snapshots, and which option to use (Workforce issue 612):
+  'clean'  the suite INSTALLED and verified. --fresh restores it, so STEP 4 finds the suite
+           there and skips the install: it is not a test of a fresh install. --snapshot
+           replaces it.
+  'blank'  the guest BEFORE any install (ssh and a fixed address, no suite, no Tailscale).
+           --blank restores it, so STEP 4 really installs and asks its questions. It wipes
+           the guest, so it names the guest and asks first, and it stops if the guest isn't
+           the TEST one. Taken once, by hand (RUNBOOK.md); nothing here replaces or deletes it.
 
 Incus access: as a member of `incus-admin`, or via passwordless `sudo incus`
 (detected automatically). Creating the container itself (project, storage
-pool, profile, network, host NAT) is a one-time manual step — RUNBOOK.md
+pool, profile, network with its NAT) is a one-time manual step — RUNBOOK.md
 "Test appliance (Incus)".
 
 Everything the guest runs comes from the deployment bundle (cloned from
@@ -44,6 +54,7 @@ origin by bootstrap.py) — nothing is ever hand-edited in the guest.
 
 import argparse
 import getpass
+import json
 import os
 import platform
 import re
@@ -93,7 +104,11 @@ AUTH_HOSTNAME = (f"{TEST_ENV['AUTH_SUBDOMAIN']}.{BASE_DOMAIN}"
 # The appliance (environments/test.env; defaults = the devbox as built 2026-10-11).
 INSTANCE = TEST_ENV.get("INCUS_INSTANCE", "workforce-test")
 PROJECT = TEST_ENV.get("INCUS_PROJECT", "appliance")
-SNAPSHOT = TEST_ENV.get("INCUS_SNAPSHOT", "clean")
+SNAPSHOT = TEST_ENV.get("INCUS_SNAPSHOT") or "clean"               # the installed, verified suite
+BLANK_SNAPSHOT = TEST_ENV.get("INCUS_BLANK_SNAPSHOT") or "blank"   # the guest before any install
+# The one guest --blank may wipe (project, instance). Written here as well as in test.env, so that an
+# environment file edited to point at another guest can't point the wipe at it too.
+BLANK_ONLY = ("appliance", "workforce-test")
 TS_HOSTNAME = TEST_ENV.get("TAILSCALE_HOSTNAME", INSTANCE)
 SSH_KEY = os.path.expanduser(TEST_ENV.get("GUEST_SSH_KEY", "~/.ssh/id_ed25519"))
 SERVICE_USER = "workforce_app_sa"
@@ -249,9 +264,9 @@ def instance_state():
     return None
 
 
-def snapshot_exists():
+def snapshot_exists(name):
     r = incus("snapshot", "list", INSTANCE, "--format", "csv", "-c", "n")
-    return SNAPSHOT in [l.strip() for l in (r.stdout or "").splitlines()]
+    return name in [l.strip() for l in (r.stdout or "").splitlines()]
 
 
 def guest_eth0_ip():
@@ -447,24 +462,9 @@ def step0(attempts=0, check_only=False):
 
 # ============================================================ STEP 1
 
-def step1(fresh):
-    say("\n───────── STEP 1: the appliance ─────────")
+def start_guest():
+    """Start the appliance if it isn't running, and wait until `incus exec` answers."""
     state = instance_state()
-    if state is None:
-        fail(f"instance '{INSTANCE}' is gone from project '{PROJECT}' — recreate "
-             "it per RUNBOOK.md 'Test appliance (Incus)', then re-run.")
-    if fresh:
-        if not snapshot_exists():
-            fail(f"--fresh needs snapshot '{SNAPSHOT}', which does not exist yet "
-                 "— run once without --fresh, then --snapshot.")
-        note(f"restoring snapshot '{SNAPSHOT}' (the installed, verified baseline)…")
-        # No tailscale logout first: the snapshot holds the node's own state,
-        # so the restored guest comes back as the same tailnet device.
-        r = incus("snapshot", "restore", INSTANCE, SNAPSHOT)
-        if r.returncode != 0:
-            fail("snapshot restore failed: " + (r.stderr or r.stdout or "").strip())
-        ok(f"restored '{SNAPSHOT}'")
-        state = instance_state()
     if state != "RUNNING":
         note(f"starting '{INSTANCE}' (was {state})…")
         r = incus("start", INSTANCE)
@@ -477,8 +477,108 @@ def step1(fresh):
         time.sleep(2)
     else:
         fail("the appliance is running but `incus exec` does not answer.")
-    ok(f"'{INSTANCE}' is running" + (" (snapshot "
-       f"'{SNAPSHOT}' available for --fresh)" if snapshot_exists() else ""))
+
+
+def require_test_name():
+    """--blank wipes the guest, so it must be the TEST one by name, before anything else is done to it…"""
+    if (PROJECT, INSTANCE) != BLANK_ONLY:
+        fail(f"--blank only ever wipes the TEST guest '{BLANK_ONLY[1]}' in project '{BLANK_ONLY[0]}', and "
+             f"environments/test.env names '{INSTANCE}' in project '{PROJECT}'. Nothing was changed.")
+
+
+def require_test_suite():
+    """…and by what is installed on it. Any doubt stops here, with nothing changed."""
+    rc, out = guest(f"if [ -e {WORKDIR}/.env ]; then sed -n 's/^ENV_NAME=/env_name=/p' {WORKDIR}/.env | "
+                    "tail -n 1; else echo no-suite; fi")
+    said = out.strip()
+    if rc == 0 and said in ("no-suite", "env_name=test"):
+        return
+    fail(f"--blank stopped: the suite on '{INSTANCE}' doesn't say it is the test environment "
+         f"({WORKDIR}/.env: {said or 'no ENV_NAME, or it could not be read'}), so this may not be the TEST guest. "
+         "Nothing was changed. Look at what it holds before doing anything else.")
+
+
+def confirm_blank():
+    """Name the guest, say what is lost, and take only its name as a yes."""
+    say(f"\n  --blank WIPES the guest '{INSTANCE}' (Incus project '{PROJECT}') and puts back its snapshot")
+    say(f"  '{BLANK_SNAPSHOT}', from before anything was installed. Everything on it now is gone for good: the")
+    say("  databases, uploaded files, staff mail, settings, passwords and local backups.")
+    if snapshot_exists(SNAPSHOT):
+        say(f"  The snapshot '{SNAPSHOT}' stays, so --fresh can still bring back the suite as it was when that was taken;")
+        say("  STEP 3 then asks for a new Tailscale login, because this signs the guest's old device out.")
+    else:
+        say(f"  There is no '{SNAPSHOT}' snapshot, so nothing here can bring back the suite that is on it now.")
+    try:
+        answer = input(f"\n  Type {INSTANCE} to wipe it, or press Enter to stop: ").strip()
+    except EOFError:
+        fail("--blank asks before it wipes the guest, and there is nobody here to ask: run it in a terminal. "
+             "Nothing was changed.")
+    if answer != INSTANCE:
+        fail(f"--blank stopped: '{INSTANCE}' wasn't typed. Nothing was changed.")
+
+
+def leave_tailnet():
+    """Sign the guest out of Tailscale before it is wiped. The blank guest joins as a new device, and the old
+    one would otherwise stay signed in on the list with a key nobody holds any more. --fresh doesn't do this:
+    its snapshot holds the device's own state. Returns True when the guest was signed out."""
+    rc, _ = guest("command -v tailscale")
+    if rc != 0:
+        return False
+    rc, out = guest("timeout 30 tailscale logout")
+    if rc != 0:
+        warn("couldn't sign the guest out of Tailscale (" + ((out.strip().splitlines() or ["no detail"])[-1])
+             + "): remove its old device by hand in Tailscale's admin page.")
+        return False
+    ok("guest signed out of Tailscale (if its old entry is still listed in Tailscale's admin page, remove it "
+       "there so the new one can have its name)")
+    return True
+
+
+def restore_snapshot(name, extra=""):
+    r = incus("snapshot", "restore", INSTANCE, name)
+    if r.returncode != 0:
+        fail("snapshot restore failed: " + (r.stderr or r.stdout or "").strip() + extra)
+    ok(f"restored '{name}'")
+
+
+def step1(fresh, blank=False):
+    say("\n───────── STEP 1: the appliance ─────────")
+    if blank:
+        require_test_name()
+    if instance_state() is None:
+        fail(f"instance '{INSTANCE}' is gone from project '{PROJECT}' — recreate "
+             "it per RUNBOOK.md 'Test appliance (Incus)', then re-run.")
+    if fresh:
+        if not snapshot_exists(SNAPSHOT):
+            fail(f"--fresh needs snapshot '{SNAPSHOT}', which does not exist yet "
+                 "— run once without --fresh, then --snapshot.")
+        note(f"restoring snapshot '{SNAPSHOT}' (the installed, verified baseline)…")
+        # No tailscale logout first: the snapshot holds the node's own state,
+        # so the restored guest comes back as the same tailnet device.
+        restore_snapshot(SNAPSHOT)
+    if blank:
+        if not snapshot_exists(BLANK_SNAPSHOT):
+            fail(f"--blank needs snapshot '{BLANK_SNAPSHOT}' (the guest before any install), which does not exist. "
+                 "Nothing was changed. It is taken once, by hand, on a guest with no suite: RUNBOOK.md, "
+                 "'Test appliance (Incus)', step 6. This script never makes it, because an installed guest "
+                 "isn't blank.")
+        start_guest()                  # what is on it decides whether it may be wiped
+        require_test_suite()
+        confirm_blank()
+        signed_out = leave_tailnet()
+        note(f"restoring snapshot '{BLANK_SNAPSHOT}' (no suite)…")
+        restore_snapshot(BLANK_SNAPSHOT, "\n  The guest is signed out of Tailscale now: run again without --blank "
+                                         "to put it back on the tailnet." if signed_out else "")
+    start_guest()
+    if blank and installed():
+        fail(f"snapshot '{BLANK_SNAPSHOT}' holds an installed suite ({WORKDIR}/.env is there), so this can't test a "
+             "fresh install. Make a new blank one by hand: RUNBOOK.md, 'Test appliance (Incus)'.")
+    if blank:
+        ok(f"'{INSTANCE}' is blank: STEP 4 installs from nothing. If a later step stops, fix it and run again "
+           "WITHOUT --blank; it carries on from there.")
+    have_snaps = [f"'{n}' for {opt}" for n, opt in ((SNAPSHOT, "--fresh"), (BLANK_SNAPSHOT, "--blank"))
+                  if snapshot_exists(n)]
+    ok(f"'{INSTANCE}' is running" + (f" (snapshots: {', '.join(have_snaps)})" if have_snaps else ""))
 
 
 # ============================================================ STEP 2
@@ -493,8 +593,29 @@ def guest_internet_ok():
     return any(code in out for code in ("200", "301", "302")), out
 
 
+def bridge_nat():
+    """(bridge, its ipv4.nat) as Incus has them: the network the guest's eth0 is on, from the instance or its
+    profile. None for either that can't be read."""
+    r = incus("list", INSTANCE, "--format", "json")
+    try:
+        inst = [i for i in json.loads(r.stdout or "[]") if i.get("name") == INSTANCE][0]
+        eth0 = inst["expanded_devices"]["eth0"]
+        bridge = eth0.get("network") or eth0.get("parent")
+    except (ValueError, LookupError, TypeError, AttributeError):
+        return None, None
+    if not bridge:
+        return None, None
+    r = incus("network", "get", bridge, "ipv4.nat")
+    return bridge, ((r.stdout or "").strip() or "not set") if r.returncode == 0 else None
+
+
 def step2():
     say("\n───────── STEP 2: verify guest internet ─────────")
+    # A blank guest may have no curl yet, which would look like no internet (and STEP 3 needs it too).
+    if guest("command -v curl")[0] != 0:
+        note("installing curl in the guest…")
+        guest("export DEBIAN_FRONTEND=noninteractive; timeout 180 sh -c "
+              "'apt-get update -qq && apt-get install -y -qq curl ca-certificates'")
     good, out = guest_internet_ok()
     if good:
         ok(f"guest has outbound internet ({out.strip().splitlines()[-1] if out.strip() else 'probe'})")
@@ -502,24 +623,26 @@ def step2():
     host = sh_out(["curl", "-4", "-m", "8", "-sI", "https://github.com"])
     if not (host.stdout or "").upper().lstrip().startswith("HTTP"):
         fail("the devbox itself has no outbound internet — fix that first.")
-    # Known devbox gotcha: guest egress depends on the persisted host NAT for
-    # the Incus bridge (incus-nat.service: MASQUERADE + FORWARD accepts that
-    # ufw's FORWARD drop would otherwise swallow).
-    nat = sh_out(["systemctl", "is-active", "incus-nat.service"])
-    if (nat.stdout or "").strip() != "active":
-        warn("incus-nat.service is not active — restarting it (sudo)…")
-        sh(["sudo", "systemctl", "restart", "incus-nat.service"], check=False)
-        time.sleep(3)
-        good, out = guest_internet_ok()
-        if good:
-            ok("guest internet restored by restarting incus-nat.service")
-            return
+    # The guest's way out is Incus's own NAT on its bridge (ipv4.nat=true). Read here and named below, never
+    # changed: it is the devbox's network, not this deploy's (Workforce issue 613).
+    bridge, nat = bridge_nat()
+    net = bridge or "<the guest's bridge>"
+    if bridge and nat is not None and nat != "true":
+        why = (f"The bridge '{bridge}' has ipv4.nat={nat}, so nothing carries the guest's traffic out. Turn it on:\n"
+               f"    sudo incus network set {bridge} ipv4.nat=true --project {PROJECT}\n  then run this again.")
+    else:
+        why = ((f"The bridge '{bridge}' has ipv4.nat=true, as it should." if nat else
+                f"Couldn't read the bridge's NAT setting. It must be true:  sudo incus network get {net} ipv4.nat "
+                f"--project {PROJECT}")
+               + "\n  Next: the devbox's firewall. With ufw on, the guest's forwarded traffic must be let through:\n"
+                 f"    sudo ufw status verbose          (see 'routed')\n"
+                 f"    sudo ufw route allow in on {net}\n"
+                 "  and the guest's DNS, which must be 1.1.1.1 and 8.8.8.8.")
     _rc, diag = guest("ip -4 -o addr show dev eth0; ip route; cat /etc/resolv.conf; "
                       + PROBE_CMD + "; echo curl_exit=$?")
     fail("the guest has no outbound internet although the host does. Guest state:\n    "
          + diag.strip().replace("\n", "\n    ")
-         + "\n  Check: systemctl status incus-nat.service; sudo nft list ruleset | "
-           "grep -A3 10.230.4; guest DNS must be 1.1.1.1/8.8.8.8 (RUNBOOK.md).")
+         + "\n  " + why + "\n  RUNBOOK.md, 'Test appliance (Incus)', steps 2 to 4.")
 
 
 # ============================================================ STEP 3 (tailnet+DNS)
@@ -749,8 +872,8 @@ def step6_test_inbox():
 
 
 def take_snapshot():
-    """(Re)take the baseline snapshot --fresh restores. Only after a verified run."""
-    if snapshot_exists():
+    """(Re)take the baseline snapshot --fresh restores. Only after a verified run. Never the blank one."""
+    if snapshot_exists(SNAPSHOT):
         r = incus("snapshot", "delete", INSTANCE, SNAPSHOT)
         if r.returncode != 0:
             fail("could not replace the old snapshot: " + (r.stderr or "").strip())
@@ -766,7 +889,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fresh", action="store_true",
-                    help=f"restore snapshot '{SNAPSHOT}' first, then run the journey")
+                    help=f"restore snapshot '{SNAPSHOT}' (the suite installed and verified) first, then run the "
+                         "journey; not a fresh install")
+    ap.add_argument("--blank", action="store_true",
+                    help=f"WIPE the guest: restore snapshot '{BLANK_SNAPSHOT}' (no suite) first, then install from "
+                         "nothing; names the guest and asks before it does it")
     ap.add_argument("--check-only", action="store_true",
                     help="run STEP 0 (prerequisite report) and exit")
     ap.add_argument("--skip-to", type=int, default=0, choices=[0, 1, 2, 3, 4, 5],
@@ -777,10 +904,19 @@ def main():
                     help="STEP 4 runs bootstrap.py even when the suite is installed "
                          "(the installer resumes/re-converges)")
     ap.add_argument("--snapshot", action="store_true",
-                    help=f"after a successful verify, (re)take snapshot '{SNAPSHOT}'")
+                    help=f"after a successful verify, (re)take snapshot '{SNAPSHOT}' (never '{BLANK_SNAPSHOT}')")
     ap.add_argument("--tailscale-auth-key",
                     help="join the tailnet unattended (else a login URL is shown)")
     args = ap.parse_args()
+    if args.blank and args.fresh:
+        ap.error(f"--blank and --fresh can't be used together: --blank wipes the guest and installs from nothing "
+                 f"(snapshot '{BLANK_SNAPSHOT}'); --fresh goes back to the installed suite (snapshot '{SNAPSHOT}').")
+    if args.blank and args.skip_to > 1:
+        ap.error(f"--blank can't be used with --skip-to {args.skip_to}: the guest is wiped in step 1, and everything "
+                 "after it has to run again. Leave --skip-to out.")
+    if SNAPSHOT == BLANK_SNAPSHOT and (args.blank or args.fresh or args.snapshot):
+        ap.error(f"environments/test.env gives INCUS_SNAPSHOT and INCUS_BLANK_SNAPSHOT the same name ('{SNAPSHOT}'), "
+                 "so an installed suite would replace the blank guest. Give them different names.")
 
     say("═══════════════════════════════════════════════════════")
     say(f"  Workforce Suite → TEST appliance (Incus: {PROJECT}/{INSTANCE})")
@@ -793,7 +929,7 @@ def main():
         return
 
     if args.skip_to <= 1:
-        step1(args.fresh)
+        step1(args.fresh, args.blank)
     if args.skip_to <= 2:
         step2()
     if args.skip_to <= 3:
@@ -822,7 +958,9 @@ def main():
             say(f"      password: in {WORKDIR}/.env on the test box (TEST_INBOX_PASSWORD); read it with")
             say(f"      sudo incus exec --project {PROJECT} {INSTANCE} -- grep TEST_INBOX_PASSWORD {WORKDIR}/.env")
     say("  Reachable from any device on your tailnet (test-CA root installed).")
-    say(f"  Reset to the baseline:  deploy_to_test.py --fresh   (snapshot '{SNAPSHOT}')")
+    say("  To start again, deploy_to_test.py with:")
+    say(f"    --fresh   back to the installed, verified suite (snapshot '{SNAPSHOT}'); no install is tested")
+    say(f"    --blank   wipe the guest and install from nothing (snapshot '{BLANK_SNAPSHOT}'); asks first")
     say("═══════════════════════════════════════════════════════")
 
 
