@@ -200,23 +200,44 @@
 # names start with wf- because an older docker cp left root-owned copies under the old names, which this user
 # can neither overwrite nor remove in the sticky /tmp until the container is recreated.
 # Service account + invitation-only role + API token, converged inside authentik. The key goes
-# in on stdin (never argv or env); the script is idempotent.
-- name: invite service account converged
-  ansible.builtin.shell: >-
-    docker exec -i workforce-deploy-authentik-server-1 sh -c 'cat > /tmp/wf-invite-service-account.py'
-    < {{ role_path }}/files/invite-service-account.py &&
-    docker exec -i -w / workforce-deploy-authentik-server-1
-    ak shell -c "exec(open('/tmp/wf-invite-service-account.py').read())"
-  args:
-    stdin: "{{ ak_invite_token }}"
-  register: ak_invite_sa
-  until: "'workforce-invites converged' in (ak_invite_sa.stdout | default(''))"
-  retries: 10
-  delay: 6
-  changed_when: false
-  no_log: true
-  environment:
-    DOCKER_HOST: "unix:///run/user/{{ ak_su_uid.stdout }}/docker.sock"
+# in on stdin (never argv or env); the script is idempotent. It is no_log, since its input is that key, which would
+# also hide why the script refuses (the account may read every authentik event, say), so the rescue says it (Workforce
+# issue 482): the script's own sentence and nothing else it printed. bin/update.sh shows the same line
+# (identity_converge_reason in bin/lib/common.sh), and bin/tests/identity-reason-test.sh keeps the list of
+# beginnings in step with the script.
+- name: invite service account
+  block:
+    - name: invite service account converged
+      ansible.builtin.shell: >-
+        docker exec -i workforce-deploy-authentik-server-1 sh -c 'cat > /tmp/wf-invite-service-account.py'
+        < {{ role_path }}/files/invite-service-account.py &&
+        docker exec -i -w / workforce-deploy-authentik-server-1
+        ak shell -c "exec(open('/tmp/wf-invite-service-account.py').read())"
+      args:
+        stdin: "{{ ak_invite_token }}"
+      register: ak_invite_sa
+      until: "'workforce-invites converged' in (ak_invite_sa.stdout | default(''))"
+      retries: 10
+      delay: 6
+      changed_when: false
+      no_log: true
+      environment:
+        DOCKER_HOST: "unix:///run/user/{{ ak_su_uid.stdout }}/docker.sock"
+  rescue:
+    - name: why the invite service account is not set up
+      vars:
+        ak_invite_reasons: >-
+          {{ ((ak_invite_sa.stderr | default('')).splitlines() + (ak_invite_sa.stdout | default('')).splitlines())
+             | select('match', '(workforce-invites: |the sign-in status |the shared sign-in code |invite token key )')
+             | reject('search', (ak_invite_token or 'no token') | regex_escape) | list }}
+        ak_invite_no_reason: >-
+          its script stopped (exit {{ ak_invite_sa.rc | default('unknown') }}) without a reason that is safe to show: the
+          rest of its output is hidden, because its input is a secret. Check that the sign-in server runs
+          (docker compose ps authentik-server), then run this again
+      ansible.builtin.fail:
+        msg: >-
+          The sign-in service account (workforce-invites) is not set up:
+          {{ ak_invite_reasons | last | default(ak_invite_no_reason, true) }}
 
 # ---------- Workforce ADR-0039: settings inside authentik a blueprint can't make ----------
 # The first-run page closed (Setup flag), wrong tries counted below the lock, and the emergency administrator's

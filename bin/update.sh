@@ -158,14 +158,16 @@ backup_before_change pre-update || fail "Backup failed — update aborted (nothi
 # itself is never re-rendered by this script, so add the line to .env by hand on older installs.
 if [ -f inventories/local/hosts.yml ] && command -v ansible-playbook >/dev/null 2>&1; then
   say "Converging the identity plane (sign-in and staff invitations)…"
-  ansible-playbook -i inventories/local/hosts.yml ansible/site.yml --tags identity \
+  if ! ansible-playbook -i inventories/local/hosts.yml ansible/site.yml --tags identity \
       -e github_token=unused -e ak_admin_password= \
       -e "app_hostname=${APP_HOSTNAME}" -e "auth_hostname=${AUTH_HOSTNAME}" \
       -e "webmail_hostname=${WEBMAIL_HOSTNAME:-}" \
       -e "admin_recovery_email=${ADMIN_RECOVERY_EMAIL:-}" \
       -e "smtp_host=${SMTP_HOST:-}" -e "signin_smtp_host=${SIGNIN_SMTP_HOST:-}" \
-      >"backups/identity-converge.log" 2>&1 \
-    || fail "Identity converge failed — update aborted (nothing else was changed). See backups/identity-converge.log"
+      >"backups/identity-converge.log" 2>&1; then
+    IDENTITY_WHY="$(identity_converge_reason backups/identity-converge.log)"
+    fail "Identity converge failed — update aborted (nothing else was changed).${IDENTITY_WHY:+ ${IDENTITY_WHY}.} See backups/identity-converge.log"
+  fi
 fi
 secret_modes   # again: the converge may (re)write secret files; the app must still read them
 mkdir -p actions/requests actions/results   # older installs; bin/server-actions.sh sets their modes

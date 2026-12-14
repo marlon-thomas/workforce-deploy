@@ -90,12 +90,15 @@ converge_identity() {
     apply_webmail_blueprint
   elif [ -f inventories/local/hosts.yml ] && command -v ansible-playbook >/dev/null 2>&1; then
     say "Setting up webmail sign-in…"
-    ansible-playbook -i inventories/local/hosts.yml ansible/site.yml --tags identity \
+    local why
+    if ! ansible-playbook -i inventories/local/hosts.yml ansible/site.yml --tags identity \
         -e github_token=unused -e ak_admin_password= \
         -e "app_hostname=${APP_HOSTNAME}" -e "auth_hostname=${AUTH_HOSTNAME}" \
         -e "webmail_hostname=$1" \
-        >"backups/identity-converge.log" 2>&1 \
-      || fail "Sign-in setup failed — see backups/identity-converge.log"
+        >"backups/identity-converge.log" 2>&1; then
+      why="$(identity_converge_reason backups/identity-converge.log)"
+      fail "Sign-in setup failed.${why:+ ${why}.} See backups/identity-converge.log"
+    fi
   else
     fail "This box has no local ansible inventory; staff email needs the identity converge (bin/install.sh sets it up)."
   fi

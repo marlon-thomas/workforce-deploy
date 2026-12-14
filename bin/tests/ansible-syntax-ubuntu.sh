@@ -6,11 +6,106 @@
 # nothing else would notice.
 #
 # Runs ansible-playbook --syntax-check on site.yml in a pinned Ubuntu 24.04 container with apt's
-# ansible-core, installed as install.sh installs it. Needs docker; the repository is mounted read-only.
+# ansible-core, installed as install.sh installs it. Then runs two of the playbook's own tasks there,
+# for real, as the service user: the one that writes .env (Workforce issues 150 and 431: what env.j2
+# doesn't write is kept, a further run changes nothing, no value is printed even with --diff) and the
+# one that makes the app's sign-in service account (issue 482: a refusal is said in the script's own
+# words, and the account's token never appears, even with -vvv), with docker as a fake. Needs docker;
+# the repository is mounted read-only.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 IMAGE="ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852"
-docker run --rm -v "$PWD:/w:ro" "$IMAGE" bash -c '
+WORK="$(mktemp -d)"; trap 'rm -rf "${WORK:?}"' EXIT
+
+cat > "$WORK/tasks.sh" <<'INSIDE'
+#!/usr/bin/env bash
+# As the service user, in the container: /tmp/a is the bundle's ansible/ folder.
+set -uo pipefail
+cd /tmp/t
+PASS=0; FAILN=0
+check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); else FAILN=$((FAILN+1)); printf 'FAIL: %s: expected [%s] got [%s]\n' "$1" "$3" "$2"; fi; }
+# play ROLE "TASK NAME" VARS-FILE [option]... — that one task of the role, with the role's own files and templates.
+play() {
+  local role="$1" task="$2" vars="$3"; shift 3
+  rm -rf play; mkdir -p play/roles
+  cp -r "/tmp/a/roles/$role" play/roles/one
+  python3 - "/tmp/a/roles/$role/tasks/main.yml" "$task" play/roles/one/tasks/main.yml <<'PY' || return 99
+import sys
+import yaml
+src, name, out = sys.argv[1:4]
+tasks = [t for t in yaml.safe_load(open(src, encoding="utf-8")) if t.get("name") == name]
+if len(tasks) != 1:
+    sys.exit("no single task named " + name)
+for t in tasks[0].get("block", []):
+    if "retries" in t:
+        t["retries"], t["delay"] = 1, 0   # the same task, without the minute of waiting
+yaml.safe_dump(tasks, open(out, "w", encoding="utf-8"))
+PY
+  printf -- '- hosts: all\n  connection: local\n  gather_facts: false\n  roles: [one]\n' > play/site.yml
+  ansible-playbook -i localhost, play/site.yml -e "@$vars" "$@" > out 2>&1
+}
+changed() { sed -n 's/.* changed=\([0-9]*\) .*/\1/p' out | tail -n 1; }
+
+# --- .env (roles/workforce)
+D=/opt/workforce-deploy; ENV_TASK=".env present with pinned version and correct image path"
+cat > env.json <<'JSON'
+{"service_user": "workforce_app_sa", "env_name": "ci", "app_hostname": "app.example.test", "auth_hostname": "auth.example.test",
+ "acme_email": "ops@example.test", "app_version": "0.2.1", "smtp_password": "fictitious relay password"}
+JSON
+play workforce "$ENV_TASK" env.json --diff; check "first run: works" "$?" 0
+check "first run: .env is made, owner-only" "$(stat -c '%a %U' "$D/.env")" "600 workforce_app_sa"
+check "first run: the version" "$(grep '^APP_VERSION=' "$D/.env")" "APP_VERSION=0.2.1"
+check "first run: the password isn't printed" "$(grep -c 'fictitious relay' out)" 0
+check "first run: no second copy is left" "$([ -e "$D/.env.rendered" ] && echo left || echo gone)" gone
+cat >> "$D/.env" <<'KEPT'
+AWS_SECRET_ACCESS_KEY='fictitious/key+1'
+TEST_INBOX_HASH='$2a$14$FictitiousFictitiousFuFictitiousFictitiousFictitious.Aa1'
+WORKFORCE_CARE_AVAILABLE=false
+KEPT
+sed 's/0\.2\.1"/0.2.2"/' env.json > env2.json
+play workforce "$ENV_TASK" env2.json --diff; check "again: works" "$?:$(changed)" "0:1"
+check "again: env.j2's own setting moves on" "$(grep '^APP_VERSION=' "$D/.env")" "APP_VERSION=0.2.2"
+check "again: what env.j2 doesn't write is kept, byte for byte" "$(grep -cxF -e "AWS_SECRET_ACCESS_KEY='fictitious/key+1'" \
+  -e 'TEST_INBOX_HASH='\''$2a$14$FictitiousFictitiousFuFictitiousFictitiousFictitious.Aa1'\''' "$D/.env")" 2
+check "again: a retired setting goes" "$(grep -c WORKFORCE_CARE_AVAILABLE "$D/.env")" 0
+check "again: no value is printed" "$(grep -c -e fictitious -e Fictitious out)" 0
+cp "$D/.env" before
+play workforce "$ENV_TASK" env2.json; check "a third run: says nothing changed" "$?:$(changed)" "0:0"
+check "a third run: nothing did" "$(cmp -s before "$D/.env" && echo same)" same
+play workforce "$ENV_TASK" env.json -e keep_env=true; check "a recovery: keeps the whole .env" "$?:$(cmp -s before "$D/.env" && echo same)" "0:same"
+
+# --- the app's sign-in service account (roles/authentik): the fake docker shows the token in every way it could
+TOKEN="FictitiousToken$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+mkdir -p fake; cat > fake/docker <<'SH'
+#!/usr/bin/env bash
+case "$*" in *"ak shell"*) ;; *) cat > /dev/null; exit 0 ;; esac
+key="$(cat)"
+echo "### authentik shell"; echo "workforce-invites: $key"
+echo "{\"event\": \"noise $key\"}" >&2
+if [ "$SAY" = ok ]; then echo "workforce-invites converged"; exit 0; fi
+echo "$SAY" >&2; exit 1
+SH
+chmod +x fake/docker; export PATH="$PWD/fake:$PATH"
+printf '{"service_user": "workforce_app_sa", "ak_invite_token": "%s", "ak_su_uid": {"stdout": "0"}}' "$TOKEN" > sa.json
+SA_TASK="invite service account"
+LEAK="workforce-invites: it may read every authentik event (a role or group gives it): remove that, then run this again"
+. /opt/workforce-deploy/bin/lib/common.sh
+SAY="$LEAK" play authentik "$SA_TASK" sa.json -vvv; check "a refusal: the play fails" "$([ "$?" -ne 0 ] && echo failed)" failed
+check "a refusal: said in the script's words" "$(identity_converge_reason out)" "The sign-in service account (workforce-invites) is not set up: $LEAK"
+check "a refusal: the token appears nowhere, even with -vvv" "$(grep -c "$TOKEN" out)" 0
+SAY="Traceback: something with $TOKEN" play authentik "$SA_TASK" sa.json -vvv; check "another failure: the play fails" "$([ "$?" -ne 0 ] && echo failed)" failed
+check "another failure: says where to look" "$(identity_converge_reason out | grep -c 'without a reason that is safe to show.*docker compose ps authentik-server')" 1
+check "another failure: the token appears nowhere" "$(grep -c "$TOKEN" out)" 0
+SAY=ok play authentik "$SA_TASK" sa.json -vvv; check "it works: the play goes on" "$?" 0
+check "it works: no reason given" "$(identity_converge_reason out)" ""
+check "it works: the token appears nowhere" "$(grep -c "$TOKEN" out)" 0
+[ "$FAILN" -eq 0 ] || { echo "--- the last play's output"; grep -v "$TOKEN" out | tail -n 25; }
+echo "playbook tasks on Ubuntu's ansible: ${PASS} passed, ${FAILN} failed"
+[ "$FAILN" -eq 0 ]
+INSIDE
+
+chmod 755 "$WORK" "$WORK/tasks.sh"   # read in there by another user
+docker run --rm -v "$PWD:/w:ro" -v "$WORK:/s:ro" "$IMAGE" bash -c '
   set -euo pipefail
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq >/dev/null
@@ -21,5 +116,10 @@ docker run --rm -v "$PWD:/w:ro" "$IMAGE" bash -c '
   cp -r /w/ansible /tmp/a
   cd /tmp/a
   ansible-playbook -i localhost, --syntax-check site.yml
+  useradd -m workforce_app_sa
+  mkdir -p /opt/workforce-deploy/bin/lib /tmp/t
+  cp /w/bin/lib/common.sh /opt/workforce-deploy/bin/lib/
+  chown -R workforce_app_sa: /opt/workforce-deploy /tmp/t /tmp/a
+  su workforce_app_sa -s /bin/bash -c "bash /s/tasks.sh"
 '
-echo "ok   ansible/site.yml loads on Ubuntu 24.04's ansible-core"
+echo "ok   ansible/site.yml loads on Ubuntu 24.04's ansible-core, and its .env and service-account tasks do what they say there"
