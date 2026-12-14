@@ -16,7 +16,8 @@
 #   6. the release key: cosign.pub, once committed, is one public key, and no private key is
 #      tracked anywhere (Workforce issues 353 and 422)
 #   7. the hermetic shell self-tests in bin/tests/ (no Docker, no network)
-#   8. the gateway files: client addresses (Workforce issue 462) and flood limits (Workforce issue 519)
+#   8. the gateway files: client addresses (Workforce issue 462), flood limits (Workforce issue 519) and security
+#      headers (Workforce issue 523)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Nothing here asks anything. Started with an input that never ends (a background tool's pipe), a check or a
@@ -304,7 +305,8 @@ for path in sys.argv[1:]:
     text = "\n".join(lines)
     for need in ("trusted_proxies static {$GATEWAY_TRUSTED_PROXIES:192.0.2.255/32}", "trusted_proxies_strict",
                  "client_ip_headers X-Forwarded-For", "(client_address) {", "header_up X-Forwarded-For {client_ip}",
-                 "header_up -Forwarded", "header_up -X-authentik-remote-ip", "header_up -X-authentik-outpost-token"):
+                 "header_up -Forwarded", "header_up -X-authentik-remote-ip", "header_up -X-authentik-outpost-token",
+                 "header_up -X-Forwarded-Prefix", "header_up -X-Forwarded-Port", "header_up -X-Forwarded-Ssl"):
         if need not in text:
             print("FAIL %s: no '%s'" % (path, need)); failed = True
     depth = 0
@@ -383,6 +385,82 @@ if len(set(snippets.values())) > 1:
 sys.exit(1 if failed else 0)
 PY
 [ "$RC" -ne 0 ] || echo "ok   every gateway file: time, header and size limits, port 80 too; refusals in words; one per-address snippet behind the switch"
+
+echo "== security headers: every gateway file"
+# Workforce issue 523: the application's health check is never answered from outside; the application's policies are
+# set by the gateway (its Content-Security-Policy replaces the application's own, so it may not lack one of its limits);
+# the sign-in server and webmail are never shown inside another site's page. Their own Content-Security-Policy (webmail's
+# for HTML attachments, the sign-in server's for the files it serves) must never be replaced: only added to, with +. The same
+# in every file, the smoke file having the application's site only. bin/tests/gateway-client-address-e2e.sh runs them.
+python3 -I - gateway/Caddyfile* <<'PY' || bad "a gateway file doesn't have the security headers as it must (Workforce issue 523)"
+import re, sys
+failed = False
+
+
+def bad(what):
+    global failed
+    failed = True
+    print("FAIL " + what)
+
+
+APP = {
+    "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    # form-action names the sign-in host: signing out is a form whose answer redirects there, and without it Chrome,
+    # Edge and Safari stop it (tried in each engine).
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+                               "script-src 'self'; object-src 'none'; frame-src 'self' blob:; frame-ancestors 'none'; "
+                               "base-uri 'self'; form-action 'self' https://{$AUTH_HOSTNAME}",
+    # geolocation stays: clocking in asks where the phone is.
+    "Permissions-Policy": "camera=(), microphone=(), payment=(), usb=(), geolocation=(self)",
+}
+SIGN_IN = {
+    "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+    "X-Content-Type-Options": "nosniff",
+    "?X-Frame-Options": "SAMEORIGIN",
+    "+Content-Security-Policy": "frame-ancestors 'self'",
+    "?Referrer-Policy": "same-origin",
+}
+WEBMAIL = {
+    "Strict-Transport-Security": "max-age=31536000",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "SAMEORIGIN",
+    "+Content-Security-Policy": "frame-ancestors 'self'",
+    "Referrer-Policy": "same-origin",
+}
+SITES = {"api:8080": ("the application's site", APP), "authentik-server:9000": ("the sign-in site", SIGN_IN),
+         "webmail:80": ("webmail's site", WEBMAIL)}
+for path in sys.argv[1:]:
+    text = "".join(l for l in open(path, encoding="utf-8") if not l.lstrip().startswith("#"))
+    found = {}
+    # A site's block, from its address to the } at the start of a line.
+    for site in re.findall(r"(?m)^[^\s(}][^\n]*\{\n((?:(?!\}).*\n)*)\}", text):
+        for upstream in re.findall(r"(?m)^\treverse_proxy (\S+)", site):
+            found[upstream] = site
+    for upstream, (name, headers) in SITES.items():
+        if upstream not in found:
+            if upstream == "api:8080" or not path.endswith(".smoke"):
+                bad("%s: no site for %s" % (path, upstream))
+            continue
+        blocks = re.findall(r"(?m)^\theader \{\n((?:\t\t.*\n)*)\t\}", found[upstream])
+        if len(blocks) != 1:
+            bad("%s: %s has %d header blocks, not one" % (path, name, len(blocks)))
+            continue
+        have = [line.strip() for line in blocks[0].splitlines()]
+        want = ['%s "%s"' % header for header in headers.items()] + ["-Server"]
+        for line in want:
+            if have.count(line) != 1:
+                bad("%s: %s lacks this header: %s" % (path, name, line))
+        for line in have:
+            if line not in want:
+                bad("%s: %s sets a header this check doesn't know (change it here and in every file): %s" % (path, name, line))
+        if upstream == "api:8080" and "\t@actuator path /actuator /actuator/*\n\trespond @actuator 404\n" not in found[upstream]:
+            bad("%s: the application's health check (/actuator) isn't refused from outside" % path)
+sys.exit(1 if failed else 0)
+PY
+[ "$RC" -ne 0 ] || echo "ok   every gateway file: no health check from outside; the application's policies; sign-in and webmail in no other site's page"
 
 echo "== self-tests"
 for t in bin/tests/*-test.sh; do

@@ -53,12 +53,17 @@
 
 # Imported in every reverse_proxy below (bin/ci-validate.sh fails if one lacks it): the sign-in server, the
 # application and webmail each receive exactly one address, the gateway's {client_ip}, whatever a browser sent. Every
-# other header that could name a client is removed, authentik's own outpost override among them.
+# other header that could name a client is removed, authentik's own outpost override among them, and those that could
+# change the address a page thinks it has (X-Forwarded-Prefix, -Port and -Ssl; Workforce issue 523): nothing here
+# sets them, so one that arrives is the client's own.
 (client_address) {
 	header_up X-Forwarded-For {client_ip}
 	header_up X-Real-IP {client_ip}
 	header_up -Forwarded
 	header_up -X-Forwarded-Host-Ip
+	header_up -X-Forwarded-Prefix
+	header_up -X-Forwarded-Port
+	header_up -X-Forwarded-Ssl
 	header_up -X-Client-IP
 	header_up -True-Client-IP
 	header_up -CF-Connecting-IP
@@ -203,6 +208,10 @@ http:// {
 	request_body /api/public/* {
 		max_size 256KiB
 	}
+	# Workforce issue 523: the application's health check is for its own container, which asks it on localhost
+	# (compose.yaml); never from outside. From outside, /api/v1/build-meta says the application is up.
+	@actuator path /actuator /actuator/*
+	respond @actuator 404
 	# Asked only by the sign-in server on the private network (staff webmail); never from outside.
 	respond /api/public/mail/* 404
 	# While the appliance controller installs an update (Workforce slice 3b), users are kept out until the new
@@ -223,12 +232,18 @@ http:// {
 		import client_address
 		header_up X-Forwarded-Proto {scheme}
 	}
+	# Workforce issue 523. Content-Security-Policy: this one replaces the application's own, so it repeats that one's
+	# limits (object-src, base-uri, form-action). form-action names the sign-in host too: signing out is a form sent to
+	# /logout, which redirects there, and Chrome, Edge and Safari hold a form's redirects to form-action as well: with
+	# 'self' alone nobody could sign out. Permissions-Policy: clocking in asks where the phone is (geolocation); the
+	# application uses none of the others.
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"
-		Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' blob:; frame-ancestors 'none'"
+		Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://{$AUTH_HOSTNAME}"
+		Permissions-Policy "camera=(), microphone=(), payment=(), usb=(), geolocation=(self)"
 		-Server
 	}
 }
@@ -274,8 +289,15 @@ http:// {
 	reverse_proxy authentik-server:9000 {
 		import client_address
 	}
+	# Workforce issue 523: no other site shows the sign-in pages inside its own. + adds a second policy beside any the
+	# sign-in server sends (browsers apply both; it sends one with the files it serves), and ? leaves its own header
+	# alone where it sends one. Referrer-Policy is its own value for its pages: its forms need the address they came
+	# from, so never no-referrer here.
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		?X-Frame-Options "SAMEORIGIN"
+		+Content-Security-Policy "frame-ancestors 'self'"
+		?Referrer-Policy "same-origin"
 		X-Content-Type-Options "nosniff"
 		-Server
 	}
@@ -298,8 +320,12 @@ http:// {
 		import client_address
 		header_up X-Forwarded-Proto {scheme}
 	}
+	# Workforce issue 523: webmail shows its own pages inside each other, and no other site may. + adds a second policy
+	# beside webmail's own, which it sends with an email's HTML attachments so no script in one runs: never replace it.
 	header {
 		Strict-Transport-Security "max-age=31536000"
+		X-Frame-Options "SAMEORIGIN"
+		+Content-Security-Policy "frame-ancestors 'self'"
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "same-origin"
 		-Server

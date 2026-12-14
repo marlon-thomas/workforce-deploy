@@ -431,7 +431,8 @@ address, so the sign-in server must see each client's own address, and nothing a
 
 **How the address is decided.** The gateway alone decides it, once, and sends exactly that one address on to the
 sign-in server, the application and webmail (`X-Forwarded-For` and `X-Real-IP`), removing every other header that
-could name a client (`Forwarded`, `True-Client-IP`, `CF-Connecting-IP`, authentik's own `X-authentik-remote-ip`, …).
+could name a client (`Forwarded`, `True-Client-IP`, `CF-Connecting-IP`, authentik's own `X-authentik-remote-ip`, …)
+or change the address a page thinks it has (`X-Forwarded-Prefix`, `X-Forwarded-Port`, `X-Forwarded-Ssl`).
 With nothing in front of the gateway the address is the connection's own, and forged headers are ignored. The
 sign-in server takes `X-Forwarded-For` only from the stack's own private networks
 (`AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS` in `compose.yaml`), which only the stack's own containers join.
@@ -591,6 +592,26 @@ after people have signed in.
 - The appliance controller doesn't switch them yet: under it they stay off, and the row says so.
 - Later (ADR-0047, proposed): live screen updates over Server-Sent Events will need the 20-minute answer limit lifted
   on their one route.
+
+### What the gateway keeps inside, and the headers it sets
+
+Workforce issue 523. The same in every Caddyfile (`bin/ci-validate.sh` refuses one that differs):
+
+- **The application's health check** (`/actuator` and everything below it) is "404 Not Found" from outside. The
+  containers' own health checks ask it inside the container, so nothing changes for them. A monitor outside asks
+  `/api/v1/build-meta` (§7c); if yours asks `/actuator/health`, change it before you update. To read it yourself, on
+  the server: `docker compose exec api curl -s http://localhost:8080/actuator/health`.
+- **The application** can't be shown inside another site's page. Its Content-Security-Policy is the gateway's, which
+  replaces the one the application sends: no plug-in content, no other base address, and forms only to itself and the
+  sign-in host (signing out is a form that goes on to there). Its Permissions-Policy switches the browser's camera,
+  microphone, payment and USB access off and leaves location on, for clocking in. Choosing or taking a photo to
+  upload isn't affected: that is the phone's own camera app.
+- **The sign-in server and webmail** can be shown inside their own pages (webmail works that way) and in no other site's. The
+  gateway adds that policy beside any they send themselves, never in its place: webmail sends one with each HTML
+  attachment, so no script in it runs.
+
+If something stops working in a browser after a change here, its developer tools (Console) name the policy that
+refused it.
 
 ## 7b. Server alerts (health watch)
 
