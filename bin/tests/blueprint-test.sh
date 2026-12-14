@@ -449,7 +449,7 @@ check "the recovery flow's policy refuses a reset link while resets by email are
 check "reset-admin.sh looks for exactly that check on the recovery flow" \
   "$(grep -c "expression__contains='wf.get(\"recovery_mail_held\") is not None')" "$RESET")" 1
 check "and says the hold is in force only when it finds it" \
-  "$(grep -c "^  HOLD=\"Password resets by email$" "$RESET")/$(grep -c "grep -qx 'mail hold: enforced'" "$RESET")" 3/1
+  "$(grep -c "^  HOLD=\"Password resets by email$" "$RESET")/$(grep -c "^if said_line 'mail hold: enforced'; then$" "$RESET")/$(grep -A 2 "^if said_line 'mail hold: enforced'; then$" "$RESET" | grep -c "are held:")/$(grep -c "^for 'admin' are held: " "$RESET")" 4/1/1/1
 # Live run and review of 497af97, finding 1: authentik keeps a policy's answer per account for up to 300 s and forgets
 # it when a policy or binding changes, never an account; so after the hold is set or lifted the script drops the cached
 # answers of the recovery flows' bindings, after the commit (and again while it looks for requests under way), and says

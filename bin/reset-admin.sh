@@ -51,6 +51,9 @@ use_docker_socket
 # (and, after a reset, "mail hold: enforced", "not enforced" or "unknown"; in both, "cache: kept" when authentik's cached
 # answers about reset links couldn't be cleared), then one last line: OK, NOT_HELD, NONE, REFUSED, FAILED <kind of
 # error> (nothing changed) or UNSURE (the time limit struck while committing). Never the password.
+# A reset prints its first line ("removed sign-in methods: ...") only after its commit: once it is there the new
+# password is set, whatever comes after it. Without that line or a known last one (its container stopped, say) nobody
+# knows what happened, and the script says so: never "nothing was changed".
 # bin/tests/authentik-lock-e2e.sh runs it on the pinned authentik, with a real database.
 RESET_PY="$(cat <<'PYEOF'
 import os, signal, sys, time
@@ -338,6 +341,11 @@ run_py() { # run_py: RESET_PY in authentik-server, stdin passed through; its out
   docker compose exec -T -w / authentik-server python -c "$RESET_PY" 2>&1 | grep -v '^{'
 }
 uuid() { cat /proc/sys/kernel/random/uuid; }
+# said_line LINE, said_start TEXT: whether OUT has that line, or one that starts with TEXT.
+said_line() { case $'\n'"$OUT"$'\n' in *$'\n'"$1"$'\n'*) return 0 ;; esac; return 1; }
+said_start() { case $'\n'"$OUT" in *$'\n'"$1"*) return 0 ;; esac; return 1; }
+AGAIN="Check that the sign-in server runs (docker compose ps authentik-server; after an install or an update, give it
+five minutes), then run this same command again: that is safe."
 
 # end_app_sessions <this recovery's id>: admin's sessions inside Workforce ended, in the application's database (issue
 # 493; bin/lib/admin-app-sessions.sql, on stdin). Its login there is admin's address at the sign-in server, or the
@@ -362,14 +370,17 @@ end_app_sessions() {
 
 if [ "${1:-}" = "--allow-reset-mail" ]; then
   OUT="$(printf 'allow-mail\n%s\n' "$(uuid)" | run_py)" || true
-  case "$(printf '%s\n' "$OUT" | tail -1)" in
-    OK) if printf '%s\n' "$OUT" | grep -qx 'cache: kept'; then
+  LAST="$(printf '%s\n' "$OUT" | tail -1)"
+  case "$LAST" in
+    OK) if said_line 'cache: kept'; then
           echo "Password resets by email for 'admin' are allowed again (within 5 minutes: the sign-in server may still refuse until then)."
         else
           echo "Password resets by email for 'admin' are allowed again."
         fi ;;
     NOT_HELD) echo "Password resets by email for 'admin' weren't held: nothing changed." ;;
-    *) echo "That didn't work ($(printf '%s\n' "$OUT" | tail -1)) — send ./bin/doctor.sh output to support."; exit 1 ;;
+    NONE|REFUSED|"FAILED "*) echo "That didn't work ($LAST): nothing was changed. Send ./bin/doctor.sh output to support."; exit 1 ;;
+    *) echo "It isn't known whether that worked: the sign-in server didn't say (last line: ${LAST:-none})."
+       echo "$AGAIN If it says the same, send ./bin/doctor.sh output to support."; exit 1 ;;
   esac
   exit 0
 fi
@@ -405,29 +416,40 @@ RID="$(uuid)"
 echo "Setting a new administrator password…"
 # printf is the shell's own: the password is in no process's arguments, only on the pipe to the container.
 OUT="$(printf 'reset\n%s\n%s\n' "$NEW_PW" "$RID" | run_py)" || true
-case "$(printf '%s\n' "$OUT" | tail -1)" in
-  OK) : ;;
-  UNSURE) echo "Reset unsure: it may or may not have been applied, and the password below isn't shown. Run it again."
-          exit 1 ;;
-  "FAILED TookTooLong") echo "Reset failed: the sign-in server was too busy to make the change within a minute, as while its set-up is"
-     echo "being applied (after an install or an update). Nothing was changed. Wait five minutes and run this again."
-     exit 1 ;;
-  *) echo "Reset failed ($(printf '%s\n' "$OUT" | tail -1)): nothing was changed. Send ./bin/doctor.sh output to support."
-     exit 1 ;;
-esac
-printf '%s\n' "$OUT" | sed '$d' | grep -v '^mail hold: \|^cache: ' | sed 's/^/  /' || true
-if printf '%s\n' "$OUT" | grep -qx 'mail hold: enforced'; then
+LAST="$(printf '%s\n' "$OUT" | tail -1)"
+if [ "$LAST" != OK ] && ! said_start 'removed sign-in methods: '; then
+  case "$LAST" in
+    "FAILED TookTooLong") echo "Reset failed: the sign-in server was too busy to make the change within a minute, as while its set-up is"
+       echo "being applied (after an install or an update). Nothing was changed. Wait five minutes and run this again." ;;
+    NONE|REFUSED|"FAILED "*) echo "Reset failed ($LAST): nothing was changed. Send ./bin/doctor.sh output to support." ;;
+    *) echo "Reset unsure: the sign-in server didn't say whether it made the change (last line: ${LAST:-none}), so no password is"
+       echo "shown, and the old password of 'admin' may no longer work."
+       echo "$AGAIN It sets and shows another password. If it says the same, send ./bin/doctor.sh output to support." ;;
+  esac
+  exit 1
+fi
+# Made, so from here on the new password is shown, even when the program was cut off after that: the old one is gone.
+printf '%s\n' "$OUT" | grep '^removed sign-in methods: \|^ended\|^still there: \|^looking again after ' | sed 's/^/  /' || true
+[ "$LAST" = OK ] || echo "  the change was made, but the sign-in server's answer was cut off after it: run this again to be sure"
+if said_line 'mail hold: enforced'; then
   HOLD="Password resets by email
 for 'admin' are held: the sign-in server makes no reset link for it until you run
 ./bin/reset-admin.sh --allow-reset-mail (do that once its email address is one
 only your organisation reads)."
-elif printf '%s\n' "$OUT" | grep -qx 'mail hold: not enforced'; then
+elif said_line 'mail hold: not enforced'; then
   HOLD="Password resets by email
 for 'admin' are recorded as held, BUT this sign-in server's set-up doesn't enforce
 that itself (it is older than this script, or its recovery flow was changed): whoever
 reads admin's recovery email address may still be sent a reset link. Bring the set-up
 up to date now (./bin/update.sh), and until then change admin's email address in
 Workforce to one only your organisation reads."
+elif ! said_start 'mail hold: '; then
+  HOLD="Password resets by email
+for 'admin' are recorded as held, BUT it isn't known that the sign-in server enforces
+that: it stopped before that was checked. Until it is, whoever reads admin's recovery
+email address may still be sent a reset link, which would then work for a day.
+${AGAIN}
+It checks this, ends any such link, and sets another new password."
 else
   HOLD="Password resets by email
 for 'admin' are recorded as held, BUT it isn't known that the sign-in server enforces

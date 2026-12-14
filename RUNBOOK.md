@@ -317,8 +317,9 @@ another network.
   `--confirm <phrase>`). The password goes to the sign-in server on stdin only and is written to no file: save it from
   the screen. It also ends `admin`'s sessions inside Workforce, and says how many; if Workforce's database doesn't
   answer it says so, still shows the password, and says what to do. If it says it isn't known that the hold is
-  enforced (the sign-in server was busy), wait 5 minutes and run the same command again. Lift the hold on resets by
-  email with `./bin/reset-admin.sh --allow-reset-mail` once the mailbox is safe again.
+  enforced (the sign-in server was busy, or stopped meanwhile), or that it isn't known whether the change was made, wait
+  5 minutes and run the same command again: that is always safe. Lift the hold on resets by email with
+  `./bin/reset-admin.sh --allow-reset-mail` once the mailbox is safe again.
 
 ## 6a. Jobs from the app
 

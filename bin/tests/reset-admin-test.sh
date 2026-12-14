@@ -115,13 +115,44 @@ run $'cache: kept\nOK' "" --allow-reset-mail
 check "the lift, the cached answers kept: exit 0" "$RC" 0
 says "the lift, the cached answers kept" "within 5 minutes: the sign-in server may still refuse until then"
 
+# ---- cut off after the commit (the sign-in server's container stopped or was made again): the change is made, so the
+# new password is shown, and nobody is told that nothing changed
+DIED="Error response from daemon: container 0123 is not running"
+for a in $'removed sign-in methods: none\nended: sessions 1, tokens 1' $'removed sign-in methods: totp 1' "$OK_LINES" \
+         $'removed sign-in methods: none\nended: sessions 1\n'"$DIED" $'removed sign-in methods: none\nended: none\nUNSURE'; do
+  run "$a" "ENDED 2"
+  check "cut off after the commit: exit 0, Workforce asked" "$RC/$(app_tries)" 0/1
+  shown "cut off after the commit"
+  says "cut off after the commit" "removed sign-in methods: "
+  says "cut off after the commit" "the change was made, but the sign-in server's answer was cut off after it: run this again to be sure"
+  says "cut off after the commit: the hold" "it isn't known that the sign-in server enforces that: it stopped before that was checked"
+  says "cut off after the commit: what to do" "then run this same command again: that is safe. It checks this, ends any such link, and sets another new password"
+  never "cut off after the commit" "nothing was changed"; never "cut off after the commit" "Reset failed"
+  never "cut off after the commit" "Error response"; never "cut off after the commit" "are held: the sign-in server"
+done
+run "$OK_LINES"$'\nmail hold: not enforced\nOK\na word from docker afterwards' "ENDED 0"
+shown "a last line that isn't the program's"; says "a last line that isn't the program's" "set-up doesn't enforce that itself"
+
 # ---- nothing changed, or nobody knows: no password, and Workforce isn't asked
-for a in "FAILED IntegrityError" "FAILED TookTooLong" UNSURE NONE REFUSED ""; do
+for a in "FAILED IntegrityError" "FAILED TookTooLong" UNSURE NONE REFUSED "" "$DIED" 'service "authentik-server" is not running'; do
   run "$a" "ENDED 2"
   check "[$a]: exit 1, Workforce not asked" "$RC/$(app_tries)" 1/0
   if [ -n "$PW" ] && ! grep -qF -- "$PW" "$WORK/out"; then ok; else bad "[$a]: the password was shown"; fi
+  case "$a" in
+    FAILED*|NONE|REFUSED) grep -qi "nothing was changed" "$WORK/out" && ok || bad "[$a]: doesn't say that nothing was changed" ;;
+    *) never "[$a]" "othing was changed"; says "[$a]" "Reset unsure: the sign-in server didn't say whether it made the change (last line: ${a:-none})"
+       says "[$a]: the old password" "the old password of 'admin' may no longer work"; says "[$a]: what to do" "then run this same command again: that is safe. It sets and shows another password" ;;
+  esac
 done
 run "FAILED TookTooLong" ""; says "too busy" "Wait five minutes and run this again"
+for a in "FAILED IntegrityError" NONE REFUSED; do
+  run "$a" "" --allow-reset-mail; check "the lift, [$a]: exit 1" "$RC" 1; says "the lift, [$a]" "That didn't work ($a): nothing was changed"
+done
+for a in UNSURE "" "$DIED"; do
+  run "$a" "" --allow-reset-mail; check "the lift, [$a]: exit 1" "$RC" 1
+  says "the lift, [$a]" "It isn't known whether that worked: the sign-in server didn't say (last line: ${a:-none})"
+  says "the lift, [$a]: what to do" "then run this same command again: that is safe"; never "the lift, [$a]" "othing was changed"
+done
 
 # ---- one SQL file, its twin named
 check "the SQL names its twin and acts as this script" \
