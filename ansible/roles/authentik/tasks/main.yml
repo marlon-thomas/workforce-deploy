@@ -126,18 +126,55 @@
 
 # Deterministic CLI import — not the worker's periodic scan (observed to stop
 # scheduling silently; an 'error' instance persists until force-reapplied).
+# Workforce issue 507: authentik's worker may apply its own default-brand.yaml at this very moment, and then there are two
+# brands named authentik-default, after which this blueprint can never apply. So brand-repair.py (its header has the
+# rules) merges such duplicates before each try, and once more after the last, when a second one may still come: there it
+# waits for authentik to have applied its own, 2 minutes at most. It changes nothing on a server with one such brand.
+# If this still fails, the rescue says what stands in the way; bin/update.sh shows the same
+# line (identity_converge_reason in bin/lib/common.sh).
 - name: blueprint applied
-  # plain `docker exec` via command: immune to community.docker collection
-  # version drift across installs (older versions lack arguments/working_directory)
-  ansible.builtin.command: >-
-    docker exec -w / workforce-deploy-authentik-server-1
-    python /manage.py apply_blueprint /blueprints/workforce-app.yaml
-  register: ak_bp
-  until: (ak_bp.rc | default(1)) == 0 and 'Blueprint invalid' not in (ak_bp.stdout | default(''))
-  retries: 40
-  delay: 10
-  environment:
-    DOCKER_HOST: "unix:///run/user/{{ ak_su_uid.stdout }}/docker.sock"
+  block:
+    - name: workforce blueprint applied
+      # plain `docker exec` via a shell: immune to community.docker collection
+      # version drift across installs (older versions lack arguments/working_directory)
+      ansible.builtin.shell: >-
+        docker exec -i -w / workforce-deploy-authentik-server-1 python -
+        < {{ role_path }}/files/brand-repair.py ;
+        docker exec -w / workforce-deploy-authentik-server-1
+        python /manage.py apply_blueprint /blueprints/workforce-app.yaml
+      register: ak_bp
+      until: (ak_bp.rc | default(1)) == 0 and 'Blueprint invalid' not in (ak_bp.stdout | default(''))
+      retries: 40
+      delay: 10
+      environment:
+        DOCKER_HOST: "unix:///run/user/{{ ak_su_uid.stdout }}/docker.sock"
+    - name: one sign-in brand
+      ansible.builtin.shell: >-
+        docker exec -i -w / workforce-deploy-authentik-server-1 python - after
+        < {{ role_path }}/files/brand-repair.py
+      register: ak_brands
+      until: (ak_brands.rc | default(1)) == 0
+      retries: 5
+      delay: 10
+      changed_when: "'merged into one' in (ak_brands.stdout | default(''))"
+      environment:
+        DOCKER_HOST: "unix:///run/user/{{ ak_su_uid.stdout }}/docker.sock"
+  rescue:
+    - name: why the sign-in set-up did not apply
+      vars:
+        ak_brands_said: >-
+          {{ ((ak_brands | default(ak_bp)).stdout | default('')).splitlines()
+             | select('match', "workforce-brands: .* couldn't be merged into one ") | list }}
+        ak_bp_no_reason: >-
+          authentik refused it, or was still starting, after every try. Check that the sign-in server runs
+          (docker compose ps authentik-server; its log: docker compose logs authentik-server), then run this again
+      ansible.builtin.fail:
+        msg: >-
+          The sign-in set-up (workforce-app.yaml) did not apply:
+          {{ ('there is more than one sign-in brand named authentik-default: ' ~ (ak_brands_said | last)[18:]
+              ~ '. Run this again in a few minutes; if it says the same, delete the ones that are not the default'
+              ~ ' in the admin pages of the sign-in server, under Brands')
+             if ak_brands_said else ak_bp_no_reason }}
 
 # The first administrator's password is needed in the blueprint only until it has been applied: its user entry is
 # state: created, so authentik never reads it again. The file is readable by every account on the host (the

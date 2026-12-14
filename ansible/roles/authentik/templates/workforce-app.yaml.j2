@@ -28,8 +28,9 @@ entries:
   # when no brand is the default yet. Applied first, it is created and made the default, and default-brand.yaml then does
   # nothing; applied after, it updates that one, already the default. Where an organisation has made its own brand the
   # default, it is left alone (authentik refuses a second default brand, which would fail this whole blueprint); the
-  # appliance controller warns about that (identity/brand.mjs). Applied at the same moment, there can be two; the
-  # controller repairs that.
+  # appliance controller warns about that (identity/brand.mjs). Applied at the same moment, there can be two, and then
+  # this blueprint can't apply: the controller merges them, and so does the role on an installation without it
+  # (files/brand-repair.py, before each try and after the last: Workforce issue 507).
   - model: authentik_brands.brand
     identifiers:
       domain: authentik-default

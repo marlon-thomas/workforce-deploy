@@ -9,8 +9,13 @@
 #      nothing;
 #   D  an organisation's own brand made the default by hand: the blueprint still applies (authentik refuses a second
 #      default brand, which would fail the whole blueprint), that brand stays the default and ours is left as it is;
+#   E  two brands named authentik-default (Workforce issue 507: both blueprints applied at the same moment): no blueprint
+#      that names that domain applies any more; the role's own step (ansible/roles/authentik: brand-repair.py, then the
+#      apply) leaves one, the default, with everything from both, and an organisation's own brand as it was; its check
+#      afterwards does the same for a second brand that came during the apply; and while a brand's row is held by
+#      somebody else nothing is changed, and the two are named;
 #   each apply applies again (an update applies it every time).
-# Needs Docker (pulls the pinned images) and python3 with jinja2 (Ansible's). Five to twenty minutes. Every container and
+# Needs Docker (pulls the pinned images) and python3 with jinja2 and yaml (Ansible's). Five to twenty minutes. Every container and
 # network it makes is removed at the end. Exit 0 = all pass.
 #   ./bin/tests/authentik-brand-e2e.sh
 set -uo pipefail
@@ -92,7 +97,7 @@ apply() { # apply <file>: 0 when it applied; the same retries as the identity co
 }
 # Every brand, one line each: domain default title has-recovery-flow (sorted by domain).
 brands() { sql "select domain || ' ' || \"default\" || ' ' || coalesce(branding_title, '-') || ' ' || (flow_recovery_id is not null)
-                from authentik_brands_brand order by domain" | tr '\n' ';'; }
+                from authentik_brands_brand order by domain, \"default\"" | tr '\n' ';'; }
 OURS="authentik-default true Workforce true;"
 
 echo "$(date +%T) A: authentik's own default brand first"
@@ -125,6 +130,68 @@ apply /blueprints/workforce-app.yaml; check "D: the blueprint still applies" $? 
 check "D: the organisation's brand stays the default; ours is left as it is" "$(brands)" "authentik-default false Workforce true;org.e2e.test true Org false;"
 apply /blueprints/workforce-app.yaml; check "D: and applies again" $? 0
 check "D: unchanged" "$(brands)" "authentik-default false Workforce true;org.e2e.test true Org false;"
+
+echo "$(date +%T) E: two brands named authentik-default"
+# role_step <number of the task in the role's block>: its command, as the role has it, on this test's server
+role_step() {
+  local cmd
+  cmd="$(python3 -c '
+import sys, yaml
+tasks = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+block = next(t for t in tasks if t.get("name") == "blueprint applied")["block"]
+print(block[int(sys.argv[2])]["ansible.builtin.shell"].replace("{{ role_path }}", sys.argv[3]).replace("workforce-deploy-authentik-server-1", sys.argv[4]))' \
+    "$REPO/ansible/roles/authentik/tasks/main.yml" "$1" "$REPO/ansible/roles/authentik" "$P-server")" || return 99
+  sh -c "$cmd" 2>&1 | grep -v '^{'
+  return "${PIPESTATUS[0]}"
+}
+two_brands() { # two_brands: authentik's own (the default, with its flows) and Workforce's (the recovery flow, the branding)
+  akshell "
+from authentik.brands.models import Brand
+from authentik.flows.models import Flow
+Brand.objects.filter(domain='authentik-default').delete()
+f = lambda slug: Flow.objects.get(slug=slug)
+has_default = Brand.objects.filter(default=True).exists()
+Brand.objects.create(domain='authentik-default', default=not has_default, flow_authentication=f('default-authentication-flow'),
+                     flow_invalidation=f('default-invalidation-flow'), flow_user_settings=f('default-user-settings-flow'))
+Brand.objects.create(domain='authentik-default', branding_title='Workforce', branding_custom_css='/* e2e */', flow_recovery=f('workforce-recovery'),
+                     attributes={'settings': {'theme': {'base': 'light'}}})
+print('TWO')" | grep -c '^TWO$'; }
+whole() { sql "select count(*) from authentik_brands_brand b where domain = 'authentik-default' and (select slug from authentik_flows_flow where flow_uuid = b.flow_authentication_id) = 'default-authentication-flow' and (select slug from authentik_flows_flow where flow_uuid = b.flow_recovery_id) = 'workforce-recovery' and flow_invalidation_id is not null and flow_user_settings_id is not null and attributes->'settings'->'theme'->>'base' = 'light'"; }
+sql "delete from authentik_brands_brand where domain = 'org.e2e.test'" >/dev/null
+check "E: two made" "$(two_brands)" 1
+check "E: there are two" "$(brands)" "authentik-default false Workforce true;authentik-default true authentik false;"
+out="$(docker exec -w / "$P-server" python /manage.py apply_blueprint /blueprints/workforce-app.yaml 2>&1)"; rc=$?
+check "E: the blueprint alone doesn't apply" "$([ "$rc" = 0 ] && case "$out" in *"Blueprint invalid"*) false ;; esac && echo applied)" ""
+out="$(role_step 0)"; check "E: the role's step applies it, at the first try" "$?:$(printf '%s' "$out" | grep -c 'Blueprint invalid')" 0:0
+check "E: and says what it merged" "$(printf '%s\n' "$out" | grep -c '^workforce-brands: merged into one, from .*titled authentik, the default, without the recovery flow); .*titled Workforce, not the default, with the recovery flow)$')" 1
+check "E: one brand, the default, Workforce's, with the recovery flow" "$(brands)" "$OURS"
+check "E: and authentik's own flows" "$(whole)" 1
+out="$(role_step 0)"; check "E: the role's step again: applies, nothing to merge" "$?:$(printf '%s\n' "$out" | grep '^workforce-brands')" \
+  "0:workforce-brands: one named authentik-default, nothing to merge"
+apply /blueprints/workforce-app.yaml; check "E: the blueprint alone applies again" $? 0
+check "E: unchanged" "$(brands)" "$OURS"
+check "E: a second one again, as if it came during the apply" "$(two_brands)" 1
+out="$(role_step 1)"; check "E: the role's check afterwards merges them" "$?:$(brands):$(whole)" "0:$OURS:1"
+# An organisation's own brand is the default: never touched, and Workforce's isn't made the default.
+sql "update authentik_brands_brand set \"default\" = false" >/dev/null
+akshell "from authentik.brands.models import Brand; Brand.objects.create(domain='org.e2e.test', default=True, branding_title='Org', branding_custom_css='/* org */')" >/dev/null
+ORG="$(sql "select md5(b::text) from authentik_brands_brand b where domain = 'org.e2e.test'")"
+check "E: two, and an organisation's own the default" "$(two_brands):$(sql "select count(*) from authentik_brands_brand")" 1:3
+role_step 0 >/dev/null; check "E: the role's step applies it" $? 0
+check "E: one of ours, not the default; the organisation's as it was, byte for byte" \
+  "$(brands)$(sql "select md5(b::text) from authentik_brands_brand b where domain = 'org.e2e.test'")" "authentik-default false Workforce true;org.e2e.test true Org false;$ORG"
+sql "delete from authentik_brands_brand where domain = 'org.e2e.test'" >/dev/null
+# A brand's row held by somebody else for longer than the repair waits: nothing changed, both named.
+check "E: two once more" "$(two_brands)" 1
+docker exec "$P-pg" psql -X -q -U authentik -d authentik -c "begin; select 1 from authentik_brands_brand for update; select pg_sleep(120); rollback" >/dev/null 2>&1 &
+HOLDER=$!
+for _ in $(seq 50); do [ "$(sql "select count(*) from pg_stat_activity where query like '%pg_sleep(120)%' and wait_event = 'PgSleep'")" = 1 ] && break; sleep 0.2; done
+out="$(role_step 1)"; check "E: held: the role's check fails" $? 1
+check "E: held: both are named" "$(printf '%s\n' "$out" | grep -cE '^workforce-brands: [0-9a-f-]{36} \(titled authentik, the default.*; [0-9a-f-]{36} \(titled Workforce.* couldn.t be merged into one \(OperationalError\)$')" 1
+check "E: held: nothing changed" "$(brands)" "authentik-default false Workforce true;authentik-default true authentik false;"
+sql "select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(120)%' and pid <> pg_backend_pid()" >/dev/null
+wait "$HOLDER" 2>/dev/null
+role_step 0 >/dev/null; check "E: let go: merged and applied" "$?:$(brands)" "0:$OURS"
 
 echo "authentik-brand-e2e: ${PASS} passed, ${FAILN} failed"
 [ "$FAILN" = 0 ]

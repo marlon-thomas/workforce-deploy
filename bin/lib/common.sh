@@ -207,11 +207,12 @@ export_oidc_signing_key() {
   chmod 644 secrets/oidc_signing_pub.pem
 }
 
-# identity_converge_reason LOG — why the identity converge couldn't set up the app's sign-in service account, from what
-# ansible wrote: the one sentence its rescue task makes for that (ansible/roles/authentik/tasks/main.yml, "why the invite
-# service account is not set up"), which never holds the account's token. Nothing when it failed at something else.
+# identity_converge_reason LOG — why the identity converge couldn't apply the sign-in set-up (Workforce issue 507) or set up
+# the app's sign-in service account (issue 482), from what ansible wrote: the one sentence a rescue task makes for that
+# (ansible/roles/authentik/tasks/main.yml, "why the sign-in set-up did not apply" and "why the invite service account is
+# not set up"), which never holds a password or the account's token. Nothing when it failed at something else.
 identity_converge_reason() {
-  { grep -oE 'The sign-in service account \(workforce-invites\) is not set up: [^"\\]*' "$1" 2>/dev/null || true; } | tail -n 1
+  { grep -oE 'The sign-in (service account \(workforce-invites\) is not set up|set-up \(workforce-app\.yaml\) did not apply): [^"\\]*' "$1" 2>/dev/null || true; } | tail -n 1
 }
 
 # ------------------------------------------------------------------ a recovery under way

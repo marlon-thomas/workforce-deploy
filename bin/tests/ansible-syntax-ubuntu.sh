@@ -6,12 +6,13 @@
 # nothing else would notice.
 #
 # Runs ansible-playbook --syntax-check on site.yml in a pinned Ubuntu 24.04 container with apt's
-# ansible-core, installed as install.sh installs it. Then runs two of the playbook's own tasks there,
+# ansible-core, installed as install.sh installs it. Then runs three of the playbook's own tasks there,
 # for real, as the service user: the one that writes .env (Workforce issues 150 and 431: what env.j2
-# doesn't write is kept, a further run changes nothing, no value is printed even with --diff) and the
+# doesn't write is kept, a further run changes nothing, no value is printed even with --diff), the
 # one that makes the app's sign-in service account (issue 482: a refusal is said in the script's own
-# words, and the account's token never appears, even with -vvv), with docker as a fake. Needs docker;
-# the repository is mounted read-only.
+# words, and the account's token never appears, even with -vvv) and the one that applies the sign-in
+# set-up (issue 507: two sign-in brands that can't be merged are named), with docker as a fake. Needs
+# docker; the repository is mounted read-only.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 IMAGE="ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852"
@@ -84,7 +85,12 @@ play workforce "$ENV_TASK" env.json -e keep_env=true; check "a recovery: keeps t
 TOKEN="FictitiousToken$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 mkdir -p fake; cat > fake/docker <<'SH'
 #!/usr/bin/env bash
-case "$*" in *"ak shell"*) ;; *) cat > /dev/null; exit 0 ;; esac
+case "$*" in
+  *" python -"*) cat > /dev/null; echo "$BRANDS"; exit "${BRANDS_RC:-0}" ;;
+  *" apply_blueprint "*) echo "$APPLY"; exit 0 ;;
+  *"ak shell"*) ;;
+  *) cat > /dev/null; exit 0 ;;
+esac
 key="$(cat)"
 echo "### authentik shell"; echo "workforce-invites: $key"
 echo "{\"event\": \"noise $key\"}" >&2
@@ -105,6 +111,17 @@ check "another failure: the token appears nowhere" "$(grep -c "$TOKEN" out)" 0
 SAY=ok play authentik "$SA_TASK" sa.json -vvv; check "it works: the play goes on" "$?" 0
 check "it works: no reason given" "$(identity_converge_reason out)" ""
 check "it works: the token appears nowhere" "$(grep -c "$TOKEN" out)" 0
+
+# --- the sign-in set-up, with two sign-in brands that can't be merged (Workforce issue 507; the same fake docker)
+BP_TASK="blueprint applied"; SAID="The sign-in set-up (workforce-app.yaml) did not apply: "
+export BRANDS="workforce-brands: a1 (titled authentik, the default, without the recovery flow); b2 (titled Workforce, not the default, with the recovery flow) couldn't be merged into one (OperationalError)" BRANDS_RC=1
+APPLY="Blueprint invalid" play authentik "$BP_TASK" sa.json; check "two sign-in brands: the play fails" "$([ "$?" -ne 0 ] && echo failed)" failed
+check "two sign-in brands: both are named, with what to do" \
+  "$(identity_converge_reason out | grep -c "^The sign-in set-up (workforce-app.yaml) did not apply: there is more than one .* a1 (titled authentik.*; b2 (titled Workforce.*Run this again in a few minutes.*under Brands$")" 1
+APPLY=applied play authentik "$BP_TASK" sa.json; check "the same after the apply: the play fails, and says so" "$([ "$?" -ne 0 ] && echo failed):$(identity_converge_reason out | grep -c 'b2 (titled Workforce')" failed:1
+export BRANDS="workforce-brands: one named authentik-default, nothing to merge" BRANDS_RC=0
+APPLY="Blueprint invalid" play authentik "$BP_TASK" sa.json; check "one brand, the blueprint refused: no brand is blamed" "$([ "$?" -ne 0 ] && echo failed):$(identity_converge_reason out | grep -c "^${SAID}authentik refused it")" failed:1
+APPLY=applied play authentik "$BP_TASK" sa.json; check "it applies: the play goes on, no reason given" "$?:$(identity_converge_reason out)" 0:
 [ "$FAILN" -eq 0 ] || { echo "--- the last play's output"; grep -v "$TOKEN" out | tail -n 25; }
 echo "playbook tasks on Ubuntu's ansible: ${PASS} passed, ${FAILN} failed"
 [ "$FAILN" -eq 0 ]
@@ -128,4 +145,4 @@ docker run --rm -v "$PWD:/w:ro" -v "$WORK:/s:ro" "$IMAGE" bash -c '
   chown -R workforce_app_sa: /opt/workforce-deploy /tmp/t /tmp/a
   su workforce_app_sa -s /bin/bash -c "bash /s/tasks.sh"
 '
-echo "ok   ansible/site.yml loads on Ubuntu 24.04's ansible-core, and its .env and service-account tasks do what they say there"
+echo "ok   ansible/site.yml loads on Ubuntu 24.04's ansible-core, and its .env, service-account and sign-in set-up tasks do what they say there"
