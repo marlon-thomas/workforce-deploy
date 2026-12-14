@@ -1003,6 +1003,11 @@ there, or finds one that doesn't match, build its indexes again (safe to run aga
 docker compose exec postgres sh -c 'reindexdb -U "$POSTGRES_USER" -d stalwart'
 ```
 
+The sign-in server's database starts with `jit=off` (its `command` in `compose.yaml`; Workforce issue 652), the
+application's with PostgreSQL's own settings. `jit` compiles a query before running it, which pays off only for long ones.
+The sign-in server asks one large query for every rule of its set-up; PostgreSQL expects billions of rows from it, gets 75,
+and compiled it for about 3.6 seconds each time: 72 times in one set-up.
+
 To move the pin (whoever maintains this bundle):
 
 1. Take the newest 16.x from <https://www.postgresql.org/support/versioning/>, and read "Migration to Version" in the

@@ -70,9 +70,8 @@
 #     gets a first sign-in's code as a checked one; an address changed meanwhile gets the next code; an error holds the
 #     email back and nothing else; a code step an error skipped signs nobody in (32, and 100 without it; 15 and 20 on
 #     the authenticator-app page); sign-in-hardening.py starts again the sign-ins planned before the limit.
-# Needs Docker (pulls the pinned images) and python3 with jinja2 (Ansible's). Fifteen to forty-five minutes (the blueprint's
-# two applies take most of it on a busy machine). Every container and
-# network it makes is removed at the end. Exit 0 = all pass.
+# Needs Docker (pulls the pinned images) and python3 with jinja2 (Ansible's). An hour to an hour and a half. Every
+# container and network it makes is removed at the end. Exit 0 = all pass.
 #   ./bin/tests/authentik-lock-e2e.sh
 VERIFIED_AUTHENTIK=2026.8.5
 set -uo pipefail
@@ -81,6 +80,9 @@ REPO="$(cd "$HERE/../.." && pwd)"
 pin() { awk -v s="  $1:" '$0 == s {on=1} on && /image:/ {print $2; exit}' "$REPO/compose.yaml"; }
 AK_IMAGE="$(pin authentik-server)"
 PG_IMAGE="$(pin authentik-postgres)"
+# How compose.yaml starts that database (its command: jit=off, Workforce issue 652), one word a line.
+mapfile -t PG_START < <(awk '/^  [^ ]/ {on = ($0 == "  authentik-postgres:")} on && $1 == "command:" {sub(/^[^[]*/, ""); print; exit}' \
+  "$REPO/compose.yaml" | python3 -c 'import json,sys; print(*json.load(sys.stdin), sep="\n")' 2>/dev/null)
 CADDY_IMAGE="$(pin gateway | sed -E 's/^\$\{GATEWAY_IMAGE:-(.*)\}$/\1/')"
 P="wf-lock-e2e-$$"
 WORK="$(mktemp -d)"
@@ -135,7 +137,7 @@ UNTRUSTED_NET="$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{e
   || die "the test networks aren't where they must be ($BACK_NET inside and $UNTRUSTED_NET outside $TRUSTED)"
 SECRET="e2e-secret-$(openssl rand -hex 16)"; PGPW="e2e-$(openssl rand -hex 8)"
 docker run -d --name "$P-pg" --network "$P-data" --network-alias authentik-postgres \
-  -e POSTGRES_USER=authentik -e POSTGRES_PASSWORD="$PGPW" -e POSTGRES_DB=authentik "$PG_IMAGE" >/dev/null || die "postgres"
+  -e POSTGRES_USER=authentik -e POSTGRES_PASSWORD="$PGPW" -e POSTGRES_DB=authentik "$PG_IMAGE" "${PG_START[@]}" >/dev/null || die "postgres"
 AK_ENV=(-e TZ=Europe/London -e AUTHENTIK_POSTGRESQL__HOST=authentik-postgres -e AUTHENTIK_POSTGRESQL__USER=authentik
   -e AUTHENTIK_POSTGRESQL__NAME=authentik -e AUTHENTIK_POSTGRESQL__PASSWORD="$PGPW" -e AUTHENTIK_SECRET_KEY="$SECRET"
   -e AUTHENTIK_ERROR_REPORTING__ENABLED=false -e AUTHENTIK_WEB__BASE_URL=https://auth.e2e.test
@@ -207,6 +209,7 @@ done
 docker exec "$P-server" python -c 'import urllib.request; urllib.request.urlopen("http://localhost:9000/-/health/ready/", timeout=3)' \
   >/dev/null 2>&1 || die "authentik never became ready"
 
+check "its database is started as compose.yaml starts it: no query compiled (issue 652)" "$(sql "show jit")" off
 echo "$(date +%T) authentik is ready; applying the blueprint"
 # ---- the blueprint, applied as the identity converge applies it, then again (it must apply again, not only once).
 # First authentik's own default flows, which the worker applies on its first start.

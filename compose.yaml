@@ -1400,6 +1400,10 @@ services:
 
   authentik-postgres:
     image: postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+    # Workforce issue 652: PostgreSQL's query compiler (jit) off, in this database alone. authentik asks one large query
+    # about its policies again and again, and PostgreSQL compiled it for some 4 seconds each time before running it for a
+    # few milliseconds: nine tenths of the time the sign-in set-up took. Both old and new databases start with it.
+    command: ["postgres", "-c", "jit=off"]
     restart: unless-stopped
     user: "999:999"   # as postgres
     read_only: true

@@ -125,6 +125,8 @@ check "after: the same major version" "${VERSION%????}" 16
 check "after: newer than 16.4 ($VERSION)" "$([ "$VERSION" -gt 160004 ] 2>/dev/null && echo yes)" yes
 check "after: the version the image's name says" "$(app 'show server_version' | sed 's/ .*//')" "$(printf '%s' "$NOW" | sed -E 's/^postgres:([0-9.]+).*/\1/')"
 check "after: both the same" "$(ak 'show server_version_num')" "$VERSION"
+check "after: the sign-in server's doesn't compile its queries, the application's as PostgreSQL has it (issue 652)" \
+  "$(ak 'show jit')/$(app 'show jit')" off/on
 check "after: the application's data, sorted as before" "$(app "$PRINT")" "$APP_WAS"
 check "after: the sign-in server's data, sorted as before" "$(ak "$PRINT")" "$AK_WAS"
 # Every database of the server that can be opened, the mail server's included (template0 can't be, and has no version).
