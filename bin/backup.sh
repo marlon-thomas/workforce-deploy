@@ -341,8 +341,10 @@ docker compose exec -T authentik-postgres pg_dump -U "${AK_DB_USER}" -d "${AK_DB
   > "${TMP}/authentik.dump"
 [ -s "${TMP}/authentik.dump" ] || { echo "Sign-in database dump is empty — backup FAILED."; exit 1; }
 
-# Staff email (mail-calendar-spec §11): the mail server's database, when this installation has one.
-if docker compose exec -T postgres psql -U "${DB_USER}" -d "${DB_NAME}" -tAc "SELECT 1 FROM pg_database WHERE datname = 'stalwart'" 2>/dev/null | grep -q 1; then
+# Staff email (mail-calendar-spec §11): the mail server's database, when this installation has one. The question is
+# on the command line, so it gets no input of its own: `exec -T` would pass on ours, which may never end (Workforce
+# issue 509).
+if docker compose exec -T postgres psql -U "${DB_USER}" -d "${DB_NAME}" -tAc "SELECT 1 FROM pg_database WHERE datname = 'stalwart'" </dev/null 2>/dev/null | grep -q 1; then
   echo "Dumping the staff mail database…"
   docker compose exec -T postgres pg_dump -U "${DB_USER}" -d stalwart -Fc > "${TMP}/mail.dump"
   [ -s "${TMP}/mail.dump" ] || { echo "Staff mail database dump is empty — backup FAILED."; exit 1; }

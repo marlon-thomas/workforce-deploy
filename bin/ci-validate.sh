@@ -19,6 +19,9 @@
 #   8. the gateway files: client addresses (Workforce issue 462) and flood limits (Workforce issue 519)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Nothing here asks anything. Started with an input that never ends (a background tool's pipe), a check or a
+# self-test's stand-in that reads its input would otherwise wait for ever (Workforce issue 509).
+exec </dev/null
 
 RC=0
 bad() { printf 'FAIL %s\n' "$*"; RC=1; }

@@ -6,6 +6,8 @@
 # clearly that they were skipped without one; CI's alpine step has it.
 #   ./bin/tests/backup-encrypt-test.sh      exit 0 = all pass
 set -uo pipefail
+# The stand-ins read their input, so this run's own is closed: section 0 gives one that never ends, under a limit.
+exec </dev/null
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REAL_AGE="$(command -v age || true)"; REAL_KEYGEN="$(command -v age-keygen || true)"
 WORK="$(mktemp -d)"; trap 'rm -rf "${WORK:?}"' EXIT
@@ -123,6 +125,22 @@ nothing_sent() { # nothing_sent <label>
 RSYNC_T='backup@vault.example.test:'; S3_T='s3://bucket/some/path'
 BAD_FORMAT='ssh-ed25519 not-a-recipient'
 BAD_CHECKSUM="age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+
+# --- 0. an input that never ends (Workforce issue 509): the scripts ask nothing, so they never wait for it. The
+# database stand-in reads whatever input it's given to the end; the real client forwards it just the same.
+mkfifo "$WORK/never-ends"; exec 8<>"$WORK/never-ends"
+open_input() { # open_input <command>... — run in the bundle with that input; 124 (busybox: 143) if it was still waiting
+  ( cd "$B" && timeout 60 "$@" ) < "$WORK/never-ends" > "$WORK/out" 2>&1
+}
+set_env "" ""
+open_input bash ./bin/backup.sh; check "an input that never ends: the backup finishes" "$?" 0
+check "an input that never ends: and it made its archive" "$(find "$B/backups" -maxdepth 1 -name '*.tar.gz' | wc -l | tr -d ' ')" 1
+open_input bash ./bin/doctor.sh --plain --smoke
+contains "an input that never ends: the health check reaches its end" "$(tail -n 1 "$WORK/out")" "# done fails="
+open_input bash ./bin/restore.sh --yes --data-only "$(find "$B/backups" -maxdepth 1 -name '*.tar.gz' | head -1)"
+check "an input that never ends: the restore finishes" "$?" 0
+contains "an input that never ends: the databases went back" "$(cat "$FAKE_RESTORES")" "pg_restore"
+exec 8>&-
 
 # --- 1. no recipient: nothing leaves, the log says why, the local backup stands
 for T in "$RSYNC_T" "$S3_T"; do

@@ -29,6 +29,9 @@ for arg in "$@"; do
     *) echo "doctor.sh: ignoring unknown option '$arg' (see --help)" >&2 ;;
   esac
 done
+# Nothing here asks anything, so nothing here reads our input: every `docker compose exec -T` below would pass it
+# on, take what a caller meant for itself, and may wait for one that never ends (Workforce issue 509).
+exec </dev/null
 IN_STACK=0
 [ "${WORKFORCE_IN_STACK:-}" = "1" ] && IN_STACK=1
 

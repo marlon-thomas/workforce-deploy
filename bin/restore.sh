@@ -121,6 +121,9 @@ if [ "$YES" -ne 1 ]; then
   read -r CONFIRM
   [ "$CONFIRM" = "RESTORE" ] || { echo "Aborted."; exit 1; }
 fi
+# The key and the answer have been read. Nothing below asks anything, and every `docker compose exec -T` that isn't
+# given a file would pass our input on and may wait for one that never ends (Workforce issue 509).
+exec </dev/null
 
 echo "Verifying the backup against scratch databases…"
 pg_verify_dump postgres "$DB_USER" "$TMP/database.dump" \
