@@ -711,9 +711,12 @@ reset_env
 clear_calls; remember_env
 touch "$WORK/fake/slow-backup"
 first="$(new_id)"; request "$first" backup-now '{}'
-SA_LIMIT_BACKUP=2 SA_KILL_GRACE=2 bash "$SA" --once > "$WORK/out" 2>&1 &
+# The limit leaves room for the checks below on a busy machine: they need the job still running (Workforce issue 538).
+SA_LIMIT_BACKUP=10 SA_KILL_GRACE=2 bash "$SA" --once > "$WORK/out" 2>&1 &
 slow=$!
-for _ in $(seq 1 30); do [ -f "$WRK/running" ] && break; sleep 0.2; done
+# The marker comes first and the job's state just after it, so wait for each.
+for _ in $(seq 1 50); do [ -f "$WRK/running" ] && break; sleep 0.2; done
+for _ in $(seq 1 30); do [ "$(state_of "$first")" = RUNNING ] && break; sleep 0.2; done
 check "a job in progress is marked" "$([ -f "$WRK/running" ] && echo yes || echo no)" yes
 check "a job in progress: RUNNING" "$(state_of "$first")" RUNNING
 contains "a job in progress: has a deadline" "$(jq -r .deadline "$RES/$first.json")" "T"
