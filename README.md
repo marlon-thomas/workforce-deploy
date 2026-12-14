@@ -287,6 +287,8 @@ several organisations, nobody can set them in the app and everyone has these.
 
 - `BRAND_PRODUCT_NAME` in `.env`: the app's name, at the top of every page, on PDFs and under the icon
   on staff's phones. Default `Workforce`. The sign-in page always says Workforce, whatever is set.
+  A name with a space goes in single quotes, one with an apostrophe in double quotes:
+  `BRAND_PRODUCT_NAME="St Mary's"`.
 - The logo: a PNG or JPG at `branding/logo.png` in this bundle (or another file in `branding/`, named
   by `BRAND_LOGO_FILE`), at most 2 MB and 4096 pixels a side. **SVG and WebP are refused.** git
   ignores it: it's this server's, not the repo's, and backups don't hold it, so keep your own copy.

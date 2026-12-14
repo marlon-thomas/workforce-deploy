@@ -50,11 +50,14 @@ changed() { sed -n 's/.* changed=\([0-9]*\) .*/\1/p' out | tail -n 1; }
 D=/opt/workforce-deploy; ENV_TASK=".env present with pinned version and correct image path"
 cat > env.json <<'JSON'
 {"service_user": "workforce_app_sa", "env_name": "ci", "app_hostname": "app.example.test", "auth_hostname": "auth.example.test",
- "acme_email": "ops@example.test", "app_version": "0.2.1", "smtp_password": "fictitious relay password"}
+ "acme_email": "ops@example.test", "app_version": "0.2.1", "smtp_password": "fictitious relay password",
+ "ops_heartbeat_url": "https://kuma.example.test/api/push/fictitious?status=up&msg=OK", "brand_product_name": "St Mary's"}
 JSON
 play workforce "$ENV_TASK" env.json --diff; check "first run: works" "$?" 0
 check "first run: .env is made, owner-only" "$(stat -c '%a %U' "$D/.env")" "600 workforce_app_sa"
 check "first run: the version" "$(grep '^APP_VERSION=' "$D/.env")" "APP_VERSION=0.2.1"
+check "first run: an address with & in it is quoted" "$(grep -cxF "OPS_HEARTBEAT_URL='https://kuma.example.test/api/push/fictitious?status=up&msg=OK'" "$D/.env")" 1
+check "first run: an apostrophe is in double quotes, for Docker Compose" "$(grep '^BRAND_PRODUCT_NAME=' "$D/.env")" "BRAND_PRODUCT_NAME=\"St Mary's\""
 check "first run: the password isn't printed" "$(grep -c 'fictitious relay' out)" 0
 check "first run: no second copy is left" "$([ -e "$D/.env.rendered" ] && echo left || echo gone)" gone
 cat >> "$D/.env" <<'KEPT'
@@ -72,6 +75,9 @@ check "again: no value is printed" "$(grep -c -e fictitious -e Fictitious out)" 
 cp "$D/.env" before
 play workforce "$ENV_TASK" env2.json; check "a third run: says nothing changed" "$?:$(changed)" "0:0"
 check "a third run: nothing did" "$(cmp -s before "$D/.env" && echo same)" same
+printf 'OPERATOR_CERT="fictitious \\"one\nfictitious two"\n' >> "$D/.env"; cp "$D/.env" before
+play workforce "$ENV_TASK" env2.json; check "a value over two lines: stops, .env as it was" "$([ "$?" -ne 0 ] && echo stopped):$(cmp -s before "$D/.env" && echo same)" stopped:same
+check "a value over two lines: named, not printed" "$([ "$(grep -c "the value of OPERATOR_CERT runs over more than one line" out)" -gt 0 ] && echo named):$(grep -c 'fictitious' out)" named:0
 play workforce "$ENV_TASK" env.json -e keep_env=true; check "a recovery: keeps the whole .env" "$?:$(cmp -s before "$D/.env" && echo same)" "0:same"
 
 # --- the app's sign-in service account (roles/authentik): the fake docker shows the token in every way it could
@@ -118,7 +124,7 @@ docker run --rm -v "$PWD:/w:ro" -v "$WORK:/s:ro" "$IMAGE" bash -c '
   ansible-playbook -i localhost, --syntax-check site.yml
   useradd -m workforce_app_sa
   mkdir -p /opt/workforce-deploy/bin/lib /tmp/t
-  cp /w/bin/lib/common.sh /opt/workforce-deploy/bin/lib/
+  cp /w/bin/lib/common.sh /w/bin/lib/env-file.sh /opt/workforce-deploy/bin/lib/
   chown -R workforce_app_sa: /opt/workforce-deploy /tmp/t /tmp/a
   su workforce_app_sa -s /bin/bash -c "bash /s/tasks.sh"
 '

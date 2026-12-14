@@ -282,15 +282,43 @@ signin_starttls_old_default() {
 # carried along for ever. Separated by spaces; only names that nothing here uses (bin/tests/env-rerun-test.sh checks).
 ENV_RETIRED_KEYS="WORKFORCE_CARE_AVAILABLE"
 
+# env_quotes_for_compose FILE — the installer's freshly rendered .env, made readable by Docker Compose as well as by
+# the scripts. Ansible's quote filter writes an apostrophe in a value as '"'"', which bash reads and Compose refuses,
+# and then no docker compose command works at all (an app name such as St Mary's). Such a value goes in double quotes
+# instead, which both read as it is. What no form holds for both (an apostrophe beside a ", $, ` or \, or a \ at the
+# end) is refused, naming the setting and never its value, with FILE as it was.
+env_quotes_for_compose() {
+  local file="$1" out rc=0
+  out="$(awk '
+    { line[NR] = $0 }
+    /^[A-Za-z_][A-Za-z0-9_]*=\047.*\047$/ {
+      at = index($0, "="); v = substr($0, at + 2, length($0) - at - 2)
+      gsub(/\047"\047"\047/, "\047", v)
+      apostrophe = index(v, "\047")
+      if (v ~ /\\$/ || (apostrophe && v ~ /["$`\\]/)) bad = bad (bad == "" ? "" : ", ") substr($0, 1, at - 1)
+      else if (apostrophe) line[NR] = substr($0, 1, at) "\"" v "\""
+    }
+    END {
+      if (bad != "") { print bad; exit 3 }
+      for (i = 1; i <= NR; i++) print line[i]
+    }' "$file")" || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    echo ".env can't hold the value of ${out} so that both Docker Compose and the scripts read it: it has an apostrophe (') beside a \", \$, \` or \\, or ends in a \\. Change that value, then run the installer again. .env was not changed." >&2
+  fi
+  [ "$rc" -eq 0 ] || return 1
+  printf '%s\n' "$out" > "$file"
+}
+
 # env_keep_unwritten NEW OLD — the installer renders .env afresh from env.j2 (NEW). Every setting in the server's
 # .env (OLD) that NEW doesn't write is added to the end of NEW, its line as it was, so a run of the installer never
 # loses one (Workforce issues 150 and 431): the off-site target's AWS_* keys, the test inbox, or anything else an
 # operator added by hand. The settings NEW writes (the pinned version, the image, ...) stay NEW's, and
 # ENV_RETIRED_KEYS are dropped. A setting in OLD more than once is kept once, its last line, the one that counts when
-# sourced. No OLD = nothing to keep. Never prints a value. A kept value that runs over more than one line would be
-# cut short and leave NEW unreadable: refused, naming the setting, with NEW as it was.
+# sourced. No OLD = nothing to keep. Never prints a value. A value that runs over more than one line would be cut
+# short, and its other lines taken for settings: the first in OLD, kept or not, is refused by its line and name, with
+# NEW as it was.
 env_keep_unwritten() {
-  local new="$1" old="$2" kept rc=0
+  local new="$1" old="$2" kept rc=0 what
   [ -f "$new" ] || return 1
   [ -f "$old" ] || return 0
   kept="$(awk -v retired="$ENV_RETIRED_KEYS" '
@@ -298,23 +326,32 @@ env_keep_unwritten() {
       sub(/^[ \t]*(export[ \t]+)?/, "", line)
       return match(line, /^[A-Za-z_][A-Za-z0-9_]*=/) ? substr(line, 1, RLENGTH - 1) : ""
     }
-    function unclosed(line,   v, q) {   # it opens a quote that this line never closes
-      v = substr(line, index(line, "=") + 1); q = substr(v, 1, 1)
-      return (q == "\047" || q == "\"") && index(substr(v, 2), q) == 0
+    function goes_on(line,   i, n, c, q, before) {   # as bash reads it: the end of the line is inside a quote, or escaped
+      n = length(line); q = ""; before = " "
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        if (q == "\047") { if (c == q) q = "" }
+        else if (c == "\\") { if (i == n) return 1; i++ }
+        else if (q == "\"") { if (c == q) q = "" }
+        else if (c == "\047" || c == "\"") q = c
+        else if (c == "#" && (before == " " || before == "\t")) return 0   # the rest is a comment
+        before = c
+      }
+      return q != ""
     }
     BEGIN { n = split(retired, r, " "); for (i = 1; i <= n; i++) skip[r[i]] = 1; n = 0 }
     { k = key($0) }
-    k == "" { next }
-    part == "new" { skip[k] = 1; next }
-    k in skip { next }
+    part == "new" { if (k != "") skip[k] = 1; next }
+    goes_on($0) { print FNR, k; bad = 1; exit }
+    k == "" || k in skip { next }
     { if (!(k in last)) order[++n] = k; last[k] = $0 }
     END {
-      for (i = 1; i <= n; i++) if (unclosed(last[order[i]])) { bad = 1; print order[i] }
       if (bad) exit 3
       for (i = 1; i <= n; i++) print last[order[i]]
     }' part=new "$new" part=old "$old")" || rc=$?
   if [ "$rc" -eq 3 ]; then
-    echo "${old##*/}: the value of ${kept//$'\n'/, } runs over more than one line, so it can't be kept safely. Put it on one line, in single quotes, then run the installer again. ${old##*/} was not changed." >&2
+    what="${kept#* }"
+    echo "${old##*/} line ${kept%% *}: ${what:+the value of }${what:-it} runs over more than one line, so it can't be kept safely. Put it on one line, in single quotes, then run the installer again. ${old##*/} was not changed." >&2
   fi
   [ "$rc" -eq 0 ] || return 1
   [ -n "$kept" ] || return 0

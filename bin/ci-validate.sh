@@ -240,6 +240,13 @@ failed = False
 for name in sorted(read - written - outside_env_j2):
     print(f"FAIL compose.yaml reads ${{{name}}}, which env.j2 never writes into .env")
     failed = True
+# A value written bare is read by bash as code: a ping address with & in it came back empty (Workforce issue 150).
+# Only a host name, which the installer checks, may sit inside a value.
+for name, value in re.findall(r"(?m)^([A-Z_][A-Z0-9_]*)=(.*\{\{.*)$", env_j2):
+    if not re.fullmatch(r"\{\{ [^{}]* \| quote \}\}", value) \
+       and set(re.findall(r"\{\{ (.*?) \}\}", value)) - {"app_hostname", "auth_hostname"}:
+        print(f"FAIL env.j2 writes {name} without the quote filter")
+        failed = True
 for name in sorted(inputs - passed):
     print(f"FAIL env.j2 writes {{{{ {name} }}}}, which install.sh never passes in (no WFV_{name})")
     failed = True

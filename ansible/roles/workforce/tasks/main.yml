@@ -6,7 +6,9 @@
 # copy, and all of it is kept as it was (keep_env). Any other run renders it from env.j2, with what .env
 # already says (install.sh passes it all in), and every setting env.j2 doesn't write is carried over from
 # the old .env as it was (common.sh env_keep_unwritten, Workforce issues 150 and 431), so nothing set
-# there is lost. bin/tests/env-rerun-test.sh runs the second task's shell.
+# there is lost. env.j2 passes every value through the quote filter, so one with a & or a space comes back
+# whole, and env_quotes_for_compose makes what that filter writes readable by Docker Compose too.
+# bin/tests/env-rerun-test.sh runs the second task's shell.
 - name: .env present with pinned version and correct image path
   when: not (keep_env | default(false) | bool)
   block:
@@ -26,8 +28,13 @@
         set -euo pipefail
         cd /opt/workforce-deploy
         . ./bin/lib/common.sh
+        . ./bin/lib/env-file.sh
         trap 'rm -f .env.rendered' EXIT
+        env_quotes_for_compose .env.rendered
         env_keep_unwritten .env.rendered .env
+        # The last word before the old one goes: every script must be able to read the new one.
+        problem="$(env_file_problem .env.rendered)"
+        if [ -n "$problem" ]; then echo "The new .env could not be used, so .env was not changed: ${problem}" >&2; exit 1; fi
         if cmp -s .env.rendered .env; then echo unchanged; fi
         # One rename, so nothing ever reads half a file. Unchanged too: the owner and mode are put right.
         mv -f .env.rendered .env

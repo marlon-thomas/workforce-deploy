@@ -372,6 +372,11 @@ reads `\'` as not closing the quote, so a value ending in one stops the whole st
 and `#{` (the app's settings resolve placeholders), and fewer than 6 characters. The installer now
 refuses a password ending in a backslash too.
 
+**Changing `.env` by hand.** Docker Compose and the scripts both read it, so put a value that isn't a plain word in
+single quotes, or in double quotes if it has an apostrophe in it, and keep it on one line. Running the installer again
+keeps every setting. It stops, with `.env` as it was, and names the setting when a value runs over more than one line,
+ends in a backslash, or has an apostrophe together with a `"`, `$`, `` ` `` or `\`: no quoting holds those for both.
+
 **Test appliance.** `SERVER_ACTIONS_PLAIN_RELAY=mailpit:1025` lets that one relay be saved without
 STARTTLS. It's only read from `.env`, so the app can't ask for it. **Never set it in production.**
 
