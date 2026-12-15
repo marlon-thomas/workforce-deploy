@@ -1095,6 +1095,10 @@ services:
     # C library sorts text in another order than the one the databases' indexes were built in (RUNBOOK, "Updating
     # PostgreSQL"; bin/ci-validate.sh checks every PostgreSQL here). Both databases and their one-shots run this image.
     image: postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+    # Workforce issue 663: a save the database refuses goes to its log as the error alone. PostgreSQL's DETAIL line
+    # ("Failing row contains (...)", "Key (...)=(...)") would copy what the person typed into it, and so would the
+    # STATEMENT line of a statement with its values written in.
+    command: ["postgres", "-c", "log_error_verbosity=terse", "-c", "log_min_error_statement=panic"]
     restart: unless-stopped
     # The image's postgres user from the start, which already owns the data (the image's entrypoint gave it to them):
     # the entrypoint then skips its root-only steps. `docker compose exec postgres` (backups) runs as it too.
@@ -1403,7 +1407,9 @@ services:
     # Workforce issue 652: PostgreSQL's query compiler (jit) off, in this database alone. authentik asks one large query
     # about its policies again and again, and PostgreSQL compiled it for some 4 seconds each time before running it for a
     # few milliseconds: nine tenths of the time the sign-in set-up took. Both old and new databases start with it.
-    command: ["postgres", "-c", "jit=off"]
+    # As the application's database (Workforce issue 663), its log keeps no row: no DETAIL line, and no STATEMENT line,
+    # since authentik writes the values into its statements.
+    command: ["postgres", "-c", "jit=off", "-c", "log_error_verbosity=terse", "-c", "log_min_error_statement=panic"]
     restart: unless-stopped
     user: "999:999"   # as postgres
     read_only: true

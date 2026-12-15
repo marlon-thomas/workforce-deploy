@@ -183,14 +183,17 @@ for image, where in postgres.items():
     if not re.fullmatch(r"postgres:16\.[0-9]+-bookworm@sha256:[0-9a-f]{64}", image):
         bad(f"{', '.join(where)}: {image} isn't postgres:16.<minor>-bookworm by digest")
 # Workforce issue 652: the sign-in server's database doesn't compile its queries (jit=off); the application's keeps
-# PostgreSQL's own settings.
+# PostgreSQL's own settings. Issue 663: neither writes a refused row to its log, in a DETAIL line or a STATEMENT line.
+TERSE = ("-c", "log_error_verbosity=terse", "-c", "log_min_error_statement=panic")
 for label, services in (("compose.yaml", base), ("compose.dev.yaml", dev)):
     start = services["authentik-postgres"].get("command") or []
     if start[:1] != ["postgres"] or ("-c", "jit=off") not in zip(start, start[1:]):
         bad(f"{label}: authentik-postgres starts with {start}, without jit=off: the sign-in set-up takes minutes longer")
+    if tuple(start[-len(TERSE):]) != TERSE:
+        bad(f"{label}: authentik-postgres starts with {start}, not ending {' '.join(TERSE)}: its log keeps refused rows")
     start = services["postgres"].get("command")
-    if start:
-        bad(f"{label}: postgres starts with {start}, not with PostgreSQL's own settings")
+    if start != ["postgres", *TERSE]:
+        bad(f"{label}: postgres starts with {start}, not with PostgreSQL's own settings and {' '.join(TERSE)}")
 limit = base["api"]["environment"].get("WORKFORCE_MAX_BODY_BYTES")
 if limit != "1048576":
     bad(f"api: WORKFORCE_MAX_BODY_BYTES is {limit!r} when nothing sets it, not the app's own 1048576")
@@ -210,7 +213,7 @@ if not opened:
     bad("compose.dev.yaml publishes no port: this check has nothing to look at")
 sys.exit(1 if failed else 0)
 PY
-    echo "ok   databases' first set-up time and their one PostgreSQL 16 on bookworm, the sign-in server's with jit=off, the app's request limit, development ports on 127.0.0.1 alone"
+    echo "ok   databases' first set-up time and their one PostgreSQL 16 on bookworm, the sign-in server's with jit=off, neither logging a refused row, the app's request limit, development ports on 127.0.0.1 alone"
   else
     bad "a compose setting (above)"
   fi
