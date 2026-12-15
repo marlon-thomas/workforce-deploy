@@ -554,7 +554,7 @@ REFUSING = {  # the answer that refuses, by where it is bound (deny stage or a s
     "workforce-only-the-emergency-administrator": False, "workforce-code-try": True, "workforce-codes-paused": True,
     "workforce-password-seen": True, "workforce-password-replaced": True, "workforce-password-unchanged": False,
     "workforce-email-code-ready": True, "workforce-code-email-limit": True, "workforce-no-code-checked": True,
-    "workforce-code-checked": False,
+    "workforce-code-checked": False, "workforce-reset-link-person": False, "workforce-reset-own-account": False,
 }
 def rendered_policies():
     """{name: source} for every expression policy in the blueprint that isn't removed, as authentik would hold it."""
@@ -749,6 +749,67 @@ for name, src in sorted(policies.items()):
     except RuntimeError:
         escaped = True
     check(name + ": (outside a guard the error escapes, which authentik answers with fails)", escaped, True)
+
+# ---- review of issue 533: the reset policies use the link's own person, and refuse a plan whose person isn't the link's
+class Link:
+    def __init__(self, user_id): self.user_id = user_id
+class Who:
+    def __init__(self, pk): self.pk, self.is_authenticated = pk, pk is not None
+class Browser:
+    def __init__(self, signed_in=None, plan=None): self.user, self.session = Who(signed_in), {"authentik/flows/plan": plan}
+class Accounts:
+    active = {5: Person(5, "five"), 7: Person(7, "seven")}
+    @classmethod
+    def filter(cls, pk, is_active):
+        cls.found = cls.active.get(pk) if is_active else None
+        return cls
+    @classmethod
+    def first(cls): return cls.found
+import types
+for mod in ("authentik", "authentik.core", "authentik.core.models"):
+    sys.modules.setdefault(mod, types.ModuleType(mod))
+had = getattr(sys.modules["authentik.core.models"], "User", None)
+sys.modules["authentik.core.models"].User = type("User", (), {"objects": Accounts})
+def reset_step(name, plan, signed_in=None, typing=False):
+    """The policy's answer and what it says, as the step's policy, or (typing) as the prompt's check of what was typed."""
+    r, said = Req(plan), []
+    r.http_request = Browser(signed_in, plan)
+    if typing:
+        r.context = {"prompt_data": {"password": "x"}}
+    return as_authentik(name, policies[name])(r, r.context, said.append, Logger(), lambda *a, **k: False), len(said)
+PUT_BACK, OWN = "workforce-reset-link-person", "workforce-reset-own-account"
+link, old = Link(5), Person(5, "as it was when the link was made")
+p = Plan({"pending_user": old, "is_restored": link})
+check("reset link: an ordinary one goes on", (reset_step(PUT_BACK, p)[0], p.context), (True, {"is_restored": link, "pending_user": Accounts.active[5]}))
+check("reset link: for the account as it is now", p.context["pending_user"] is Accounts.active[5], True)
+check("reset link: its person may choose a password, and it is written", [reset_step(OWN, p, typing=True), reset_step(OWN, p)], [(True, 0)] * 2)
+foreign = lambda: Plan({"pending_user": Person(7, "seven"), "extra": 1, "is_restored": link})
+p = foreign()
+check("reset link: a plan whose person isn't the link's, before the first policy runs: the second refuses, with words, typed or written",
+      [reset_step(OWN, p, typing=True), reset_step(OWN, p)], [(False, 1)] * 2)
+check("reset link: the first policy sets the link's own person and leaves nothing else",
+      (reset_step(PUT_BACK, p)[0], p.context), (True, {"is_restored": link, "pending_user": Accounts.active[5]}))
+check("reset link: and then it goes on", [reset_step(OWN, p, typing=True), reset_step(OWN, p)], [(True, 0)] * 2)
+p = foreign()
+check("reset link: the same with another account signed in, which is ignored", (reset_step(PUT_BACK, p, signed_in=7)[0], p.context["pending_user"].pk,
+      reset_step(OWN, p, signed_in=7, typing=True)), (True, 5, (True, 0)))
+gone = Accounts.active.pop(5)
+check("reset link: a closed or deleted account: nobody, so refused", (reset_step(PUT_BACK, p)[0], "pending_user" in p.context,
+      reset_step(OWN, p, typing=True), reset_step(OWN, p, signed_in=7)), (True, False, (False, 1), (False, 1)))
+Accounts.active[5] = gone
+p = Plan({"pending_user": Person(None, ""), "is_restored": Link(None)})
+check("reset link: one with no person of its own is refused", (reset_step(PUT_BACK, p)[0], reset_step(OWN, p)), (True, (False, 1)))
+p = Plan({"prompt_data": {"password": "x"}})
+check("Change password: the person signed in, and nothing is taken away", (reset_step(PUT_BACK, p, signed_in=7)[0], p.context,
+      reset_step(OWN, p, signed_in=7, typing=True)), (True, {"prompt_data": {"password": "x"}}, (True, 0)))
+p = Plan({"pending_user": Person(7, "seven")})
+check("Change password: the person signed in, named", reset_step(OWN, p, signed_in=7, typing=True), (True, 0))
+check("Change password: another account, or nobody signed in: refused", [reset_step(OWN, p, signed_in=5, typing=True),
+      reset_step(OWN, p, typing=True), reset_step(OWN, Plan({}), typing=True)], [(False, 1)] * 3)
+if had is None:
+    del sys.modules["authentik.core.models"].User
+else:
+    sys.modules["authentik.core.models"].User = had
 
 # ---- the files are Jinja includes: nothing that Jinja would read as its own
 for name in ("password-pause.py", "code-tries.py", "password-unchanged.py", "sign-in-code-email-limit.py"):

@@ -327,6 +327,9 @@ password in Workforce's account menu.
   works.
 - **Nothing to do after the update.** A password somebody already has goes on working, easy or not, until they change it.
   To have someone choose a better one, send them a reset link from Workforce.
+- **A reset link changes the password of the person it was sent to, nobody else's;** with no link, only the person
+  signed in. If the sign-in server can't tell whose password to change, it changes nothing and the page says to ask for
+  a new link.
 - **No internet needed.** The check is the sign-in server's own (zxcvbn, with its lists of common passwords, names and
   words). It asks no outside service, and no password leaves the server. It can't know that a password was stolen
   somewhere else, unless it is a common one.

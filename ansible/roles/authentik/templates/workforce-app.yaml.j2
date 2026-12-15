@@ -429,6 +429,67 @@ entries:
             except Exception:
                 pass
             return False
+  # Workforce issue 533, defence in depth: a reset link only ever sets the password of the person it was made for, and
+  # with no link only the person signed in. Two policies on the reset flow, the second not trusting the first, and both
+  # guarded like every other policy here:
+  #  - workforce-reset-link-person, on the link's "Choose a new password" step and run on every request to it, sets the
+  #    pending user to the link's own person, re-read from the database (a closed account: nobody). The link itself
+  #    (is_restored) says whose it is;
+  #  - workforce-reset-own-account accepts a new password, and lets it be written, only for the link's person, or with no
+  #    link (Change password in the account menu) for the person signed in. For any other account it changes nothing and
+  #    the page says in plain words to ask for a new link.
+  # Links sent before this was installed are held to it too: authentik reads a step's policies when it runs the step.
+  - model: authentik_policies_expression.expressionpolicy
+    id: wf-reset-link-person
+    identifiers: { name: workforce-reset-link-person }
+    attrs:
+      name: workforce-reset-link-person
+      expression: |
+        try:
+            from authentik.core.models import User
+            kept = request.context["flow_plan"].context
+            link = kept.get("is_restored")
+            if link is None:
+                return True
+            for key in [k for k in kept if k != "is_restored"]:
+                kept.pop(key)
+            person = User.objects.filter(pk=link.user_id, is_active=True).first()
+            if person is not None:
+                kept["pending_user"] = person
+            return True
+        except Exception as wf_error:
+            try:
+                ak_logger.warning("workforce: an error in a sign-in policy, so it refuses", policy="workforce-reset-link-person",
+                                  error=type(wf_error).__name__)
+            except Exception:
+                pass
+            return False
+  - model: authentik_policies_expression.expressionpolicy
+    id: wf-reset-own-account
+    identifiers: { name: workforce-reset-own-account }
+    attrs:
+      name: workforce-reset-own-account
+      expression: |
+        try:
+            http = request.http_request
+            plan = request.context.get("flow_plan") or http.session.get("authentik/flows/plan")
+            link, person = plan.context.get("is_restored"), plan.context.get("pending_user")
+            if link is not None:
+                own = person is not None and person.pk is not None and person.pk == link.user_id
+            else:
+                own = http.user.is_authenticated and (person is None or person.pk == http.user.pk)
+            if own:
+                return True
+            ak_message("We can't tell whose password to change, so nothing was changed. Ask for a new link with"
+                       " \"Forgot your password?\" on the sign-in page.")
+            return False
+        except Exception as wf_error:
+            try:
+                ak_logger.warning("workforce: an error in a sign-in policy, so it refuses", policy="workforce-reset-own-account",
+                                  error=type(wf_error).__name__)
+            except Exception:
+                pass
+            return False
   - model: authentik_stages_prompt.promptstage
     id: wf-new-password-prompt
     identifiers: { name: workforce-new-password }
@@ -440,6 +501,7 @@ entries:
       validation_policies:
         - !KeyOf wf-password-hard-to-guess
         - !KeyOf wf-emergency-password
+        - !KeyOf wf-reset-own-account
   - model: authentik_stages_user_write.userwritestage
     id: wf-password-write
     identifiers: { name: workforce-password-write }
@@ -463,11 +525,19 @@ entries:
     identifiers: { target: !KeyOf wf-recovery-flow, policy: !KeyOf wf-recovery-staff-only }
     attrs: { order: 0, enabled: true }
   - model: authentik_flows.flowstagebinding
+    id: wf-reset-prompt-binding
     identifiers: { target: !KeyOf wf-recovery-flow, stage: !KeyOf wf-new-password-prompt }
-    attrs: { order: 10 }
+    attrs: { order: 10, evaluate_on_plan: false, re_evaluate_policies: true, policy_engine_mode: all }
+  - model: authentik_policies.policybinding
+    identifiers: { target: !KeyOf wf-reset-prompt-binding, policy: !KeyOf wf-reset-link-person }
+    attrs: { order: 0, enabled: true, failure_result: false }
   - model: authentik_flows.flowstagebinding
+    id: wf-reset-write-binding
     identifiers: { target: !KeyOf wf-recovery-flow, stage: !KeyOf wf-password-write }
-    attrs: { order: 20 }
+    attrs: { order: 20, evaluate_on_plan: false, re_evaluate_policies: true, policy_engine_mode: all }
+  - model: authentik_policies.policybinding
+    identifiers: { target: !KeyOf wf-reset-write-binding, policy: !KeyOf wf-reset-own-account }
+    attrs: { order: 0, enabled: true, failure_result: false }
   # Finding 1 again: a new password doesn't sign anyone in either; the ordinary sign-in follows, with a code.
   - model: authentik_flows.flowstagebinding
     identifiers: { target: !KeyOf wf-recovery-flow, stage: !KeyOf wf-enrollment-login }

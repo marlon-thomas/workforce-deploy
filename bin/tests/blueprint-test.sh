@@ -424,7 +424,18 @@ for e in entries:
                          '                                  error=type(wf_error).__name__)',
                          "            except Exception:", "                pass", "            return %s" % v])
     guarded += 1
-check("every guarded policy counted (28)", guarded == 28)
+check("every guarded policy counted (30)", guarded == 30)
+# Review of issue 533, defence in depth: a reset link sets the password of its own person only (the template says how).
+def bound(step, policy):
+    """The policy is bound to that step of the recovery flow, which runs its policies on every request and needs them all."""
+    return ("re_evaluate_policies: true, policy_engine_mode: all" in ids.get(step, "") and "target: !KeyOf wf-recovery-flow" in ids.get(step, "")
+            and [e for e in entries if "policybinding" in e and "target: !KeyOf %s, policy: !KeyOf %s }" % (step, policy) in e and "state: absent" not in e] != [])
+check("reset link: its own person is set before the page asks for a password", bound("wf-reset-prompt-binding", "wf-reset-link-person")
+      and "stage: !KeyOf wf-new-password-prompt" in ids["wf-reset-prompt-binding"])
+check("reset link: and checked again before the password is written", bound("wf-reset-write-binding", "wf-reset-own-account")
+      and "stage: !KeyOf wf-password-write" in ids["wf-reset-write-binding"])
+check("reset link, and Change password: a new password is accepted only for the right account",
+      re.search(r"- !KeyOf wf-reset-own-account$", ids["wf-new-password-prompt"].split("validation_policies:")[1], re.M) is not None)
 check("no guard logs an error's text (finding 7)", "str(wf_error)" not in text)
 
 # Final review of the controller bundle, findings 1 and 5: authentik 2026.8.5 runs each policy of a binding in the
@@ -600,6 +611,12 @@ check "authentik-policies-e2e.sh was run on the pinned authentik (set VERIFIED_A
 #      the plan under "authentik/flows/plan" (sign-in-hardening.py removes left-over plans);
 # (16) authentik's code page asks for a code when it opens, in a request of its own whose reply it ignores (our flow.html
 #      reads it), and never sends selected_challenge with a typed code, so it never sees a held-back method in its list.
+# A reset link setting only its own person's password (review of issue 533) relies on these authentik internals; re-check
+# them when the pin moves:
+# (17) while the recovery flow runs, the "is_restored" plan-context key carries the link's FlowToken, and a recovery
+#      link's token has its person as "user" (core/api/users.py, _create_recovery_link); the two reset policies read both;
+# (18) a step's policies are looked up in the database when the step runs, so a link made before a policy was bound is
+#      still held to it.
 LOCK_VERIFIED="$(sed -n 's/^VERIFIED_AUTHENTIK=//p' "$HERE/authentik-lock-e2e.sh")"
 check "authentik-lock-e2e.sh was run on the pinned authentik (issue 462; set its VERIFIED_AUTHENTIK once it passes)" \
   "$(grep -c "image: ghcr.io/goauthentik/server:${LOCK_VERIFIED}@sha256:" "$REPO/compose.yaml")" 2
