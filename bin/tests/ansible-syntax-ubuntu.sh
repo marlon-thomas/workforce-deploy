@@ -12,7 +12,8 @@
 # one that makes the app's sign-in service account (issue 482: a refusal is said in the script's own
 # words, and the account's token never appears, even with -vvv) and the ones that apply the sign-in
 # set-up (issue 507: two sign-in brands that can't be merged are named; issue 554: the first
-# administrator's password is out of the file once it has applied, whatever fails after that), with
+# administrator's password is out of the file once it has applied, whatever fails after that; and while
+# authentik's own set-up files aren't all applied, ours is applied and the play then says so), with
 # docker as a fake. Needs docker; the repository is mounted read-only.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -41,7 +42,7 @@ at = [[i for i, t in enumerate(role) if t.get("name") == n] for n in name.split(
 if any(len(found) != 1 for found in at):
     sys.exit("no single task named " + name)
 tasks = role[at[0][0]:at[-1][0] + 1]
-for t in (s for t in tasks for s in t.get("block", [])):
+for t in (s for t in tasks for s in t.get("block", [t])):
     if "retries" in t:
         t["retries"], t["delay"] = 1, 0   # the same task, without the minute of waiting
 yaml.safe_dump(tasks, open(out, "w", encoding="utf-8"))
@@ -91,7 +92,8 @@ mkdir -p fake; cat > fake/docker <<'SH'
 #!/usr/bin/env bash
 case "$*" in
   *" python - after") cat > /dev/null; echo "$BRANDS"; exit "${AFTER_RC:-${BRANDS_RC:-0}}" ;;
-  *" python -"*) cat > /dev/null; echo "$BRANDS"; exit "${BRANDS_RC:-0}" ;;
+  *" python -"*) if grep 'def wf_defaults_first' > /dev/null; then echo "workforce-defaults: (fictitious)"; exit "${OWN_RC:-0}"; fi
+    echo "$BRANDS"; exit "${BRANDS_RC:-0}" ;;
   *" apply_blueprint "*) echo "$APPLY"; exit 0 ;;
   *"ak shell"*) ;;
   *) cat > /dev/null; exit 0 ;;
@@ -118,7 +120,7 @@ check "it works: no reason given" "$(identity_converge_reason out)" ""
 check "it works: the token appears nowhere" "$(grep -c "$TOKEN" out)" 0
 
 # --- the sign-in set-up, with two sign-in brands that can't be merged (Workforce issue 507; the same fake docker)
-BP_TASK="blueprint applied .. one sign-in brand checked"; SAID="The sign-in set-up (workforce-app.yaml) did not apply: "
+BP_TASK="authentik's own set-up applied .. authentik's own set-up came first"; SAID="The sign-in set-up (workforce-app.yaml) did not apply: "
 LEFT="The sign-in set-up (workforce-app.yaml) is not finished: it applied, but "
 # The file as the role rendered it for a first install: the administrator's password in it, for everyone to read.
 BP="$D/blueprints/workforce-app.yaml"; FIRST_PW="Fictitious-Admin-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -141,6 +143,12 @@ render; AFTER_RC=137 APPLY=applied play authentik "$BP_TASK" sa.json; check "app
 check "applied, then the sign-in server went away: the password is out of the file" "$(left_in_file)" 0
 render; APPLY=applied play authentik "$BP_TASK" sa.json; check "it applies: the play goes on, no reason given" "$?:$(identity_converge_reason out)" 0:
 check "it applies: the password is out of the file, and nowhere in the output" "$(left_in_file)/$(grep -cF -- "$FIRST_PW" out)" 0/0
+# authentik's own set-up files not all applied after the wait (3), or no answer to the question at all (1).
+for rc in 3 1; do
+  render; OWN_RC=$rc APPLY=applied play authentik "$BP_TASK" sa.json; check "authentik's own set-up not known to be applied ($rc): ours is, the play then fails and says so" \
+    "$([ "$?" -ne 0 ] && echo failed):$(grep -c 'TASK .*workforce blueprint applied' out):$(identity_converge_reason out | grep -c "^${LEFT}the sign-in server hasn't applied all of its own set-up yet.*docker compose ps authentik-worker.*then run this again$")" failed:1:1
+  check "($rc) and the password is out of the file" "$(left_in_file)" 0
+done
 [ "$FAILN" -eq 0 ] || { echo "--- the last play's output"; grep -v "$TOKEN" out | tail -n 25; }
 echo "playbook tasks on Ubuntu's ansible: ${PASS} passed, ${FAILN} failed"
 [ "$FAILN" -eq 0 ]

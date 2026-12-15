@@ -5,9 +5,12 @@
 # blueprints the controller rendered from this role's templates, and the scripts below, which are this role's own files,
 # run unchanged (ansible/roles/authentik/files). What the role's tasks do in order, this does in order:
 #
-#   1. wait until authentik is ready for the Workforce blueprint (its own default flows, stages and the self-signed
-#      certificate exist: authentik-server and authentik-worker make them at their first start), then apply each
-#      blueprint the controller asks for (workforce-app.yaml, webmail-app.yaml), as `manage.py apply_blueprint` does;
+#   1. wait until authentik-worker has applied every set-up file of authentik's own, so that none comes after ours and
+#      undoes part of it (as defaults-first.py does for the role: its header has the whole story), and until what the
+#      Workforce blueprint finds is there (authentik's default flows, stages and the self-signed certificate), then
+#      apply each blueprint the controller asks for (workforce-app.yaml, webmail-app.yaml), as `manage.py
+#      apply_blueprint` does. If authentik's own still aren't all applied after the wait, ours are applied all the same
+#      (people can sign in), and this ends with that reason: run again, it finishes;
 #   2. the invitation service account (invite-service-account.py, ADR-0017), its key from /run/secrets on stdin;
 #   3. the sign-in hardening (sign-in-hardening.py, ADR-0039), after the blueprint, as the role runs it;
 #   4. the emergency administrator's recovery address (admin-recovery-email.py, ADR-0026): read, and written only when
@@ -32,6 +35,8 @@ HERE = Path("/workforce-identity")
 BLUEPRINTS = Path("/blueprints/workforce")
 MARK = "WORKFORCE_IDENTITY "
 WAIT_SECONDS = 900   # a first start can take minutes before authentik's own default blueprints are all applied
+OWN_SECONDS = 720    # of those, for authentik's own set-up files; the controller ends this program after 20 minutes
+STARTED = time.monotonic()
 NAME_OK = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-.")
 
 
@@ -120,7 +125,7 @@ def apply_blueprint(name):
     if not plain_name(name):
         fail("a blueprint was named strangely")
     content = (BLUEPRINTS / name).read_text(encoding="utf-8")
-    deadline = time.monotonic() + WAIT_SECONDS
+    deadline = max(STARTED + WAIT_SECONDS, time.monotonic() + 60)
     while True:
         tenants = ready_tenants()
         missing = prerequisites_missing(content) if tenants else "a ready tenant"
@@ -146,6 +151,93 @@ def apply_blueprint(name):
         if time.monotonic() >= deadline:
             fail(f"{name} could not be applied: {problem}")
         time.sleep(5)
+
+
+# ---- the same here and in defaults-first.py (bin/tests/defaults-first-test.sh compares them) ----
+WF_OURS = ("workforce-app.yaml", "webmail-app.yaml")
+
+
+def wf_defaults(files, rows, asked):
+    """Where authentik is with its own set-up files. `files`: {path: the file's hash}; `rows`: authentik's record of each,
+    {path: (switched on, the hash last applied, whether an apply of it is queued or running)}; `asked`: the paths asked
+    for here. Three lists of paths: waiting (an apply is to come, or authentik hasn't seen the file yet), idle (not
+    applied, and nothing is to come), failed (the same, after it was asked for)."""
+    waiting, idle, failed = [], [], []
+    for path, now in sorted(files.items()):
+        switched_on, applied, coming = rows.get(path, (True, None, True))
+        if coming:
+            waiting.append(path)
+        elif switched_on and applied != now:
+            (failed if path in asked else idle).append(path)
+    return waiting, idle, failed
+
+
+def wf_defaults_first(limit, say, pause=5, patience=60):
+    """Waits until authentik has applied its own set-up files, `limit` seconds at most. The paths still to come then: none
+    when it has (or when one can't be applied, which is said)."""
+    import time
+
+    from authentik.blueprints.models import BlueprintInstance
+    from authentik.blueprints.v1.labels import LABEL_AUTHENTIK_INSTANTIATE
+    from authentik.blueprints.v1.tasks import apply_blueprint, blueprints_discovery, blueprints_find
+    from authentik.tasks.models import Task
+    from authentik.tenants.models import Tenant
+    from django_dramatiq_postgres.models import TaskState
+
+    # The files authentik's own discovery applies, less ours (which its worker finds there too, with the same content).
+    files = {f.path: f.hash for f in blueprints_find() if f.path.rpartition("/")[2] not in WF_OURS
+             and not (f.meta and f.meta.labels.get(LABEL_AUTHENTIK_INSTANTIATE, "").lower() == "false")}
+    start = quiet = time.monotonic()
+    asked, told = set(), 0
+    while True:
+        tenant = Tenant.objects.filter(ready=True).first()
+        waiting, idle, failed = sorted(files), [], []
+        if tenant is not None:
+            with tenant:
+                # In this order: a discovery queues before it ends, and an apply writes its hash before it ends, so what
+                # ends between two of these questions is seen by the next one.
+                to_come = Task.objects.exclude(state__in=(TaskState.DONE, TaskState.REJECTED))
+                looking = to_come.filter(actor_name=blueprints_discovery.actor_name).exists()
+                queued = set(to_come.filter(actor_name=apply_blueprint.actor_name).values_list("rel_obj_id", flat=True))
+                found = {b.path: b for b in BlueprintInstance.objects.filter(path__in=list(files))}
+                rows = {path: (b.enabled, b.last_applied_hash, str(b.pk) in queued) for path, b in found.items()}
+                waiting, idle, failed = wf_defaults(files, rows, asked)
+                if not (looking or waiting or idle):
+                    if failed:
+                        say("authentik can't apply these files of its own, so Workforce's set-up goes on without them: "
+                            + ", ".join(failed))
+                    else:
+                        say("authentik has applied its own set-up (%d files)" % len(files))
+                    return []
+                if looking or queued:
+                    quiet = time.monotonic()
+                elif idle and time.monotonic() - quiet >= patience:
+                    for path in idle:
+                        apply_blueprint.send_with_options(args=(found[path].pk,), rel_obj=found[path])
+                        asked.add(path)
+        left = waiting + idle
+        if time.monotonic() - start >= limit:
+            say("authentik still hasn't applied its own set-up: " + (", ".join(left) or "it is looking at its files"))
+            return left or ["its files"]
+        if time.monotonic() - start >= told:
+            say("waiting for authentik to apply its own set-up (%d files to go)" % len(left))
+            told += 60
+        time.sleep(pause)
+# ---- the same until here ----
+
+
+def defaults_first():
+    """authentik's own set-up files applied before ours: whether they are."""
+    from django.db import DatabaseError
+
+    deadline = STARTED + OWN_SECONDS
+    while True:
+        try:
+            return not wf_defaults_first(max(0, deadline - time.monotonic()), lambda said: None)
+        except DatabaseError:      # authentik-server still makes its tables, or the database restarts
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(5)
 
 
 def workforce_provider_ok():
@@ -216,8 +308,12 @@ if mode == "converge":
     names = request.get("blueprints") or []
     if not isinstance(names, list) or "workforce-app.yaml" not in names:
         fail("the controller's request names no Workforce blueprint")
+    came_first = defaults_first()
     for name in names:
         apply_blueprint(name)
+    if not came_first:
+        fail("the sign-in set-up applied, but authentik-worker hasn't applied authentik's own yet, which could undo part"
+             " of it: check that authentik-worker runs, then try again")
     if workforce_provider_ok() is None:
         fail("the Workforce sign-in is not as its blueprint makes it (its application, its provider and client id, a signing key, a flow)")
     result["blueprints"] = names

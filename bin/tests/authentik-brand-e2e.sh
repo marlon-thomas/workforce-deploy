@@ -14,7 +14,11 @@
 #      apply) leaves one, the default, with everything from both, and an organisation's own brand as it was; its check
 #      afterwards does the same for a second brand that came during the apply; and while a brand's row is held by
 #      somebody else nothing is changed, and the two are named;
-#   each apply applies again (an update applies it every time).
+#   each apply applies again (an update applies it every time);
+#   F  (review of Workforce issue 652) authentik's own set-up files come before ours, whenever its worker gets to them: the
+#      role's wait (defaults-first.py) ends on a new server only when every one is applied and none is queued; and
+#      with one changed, as a new authentik does it, only after the worker has applied that one, which puts the title
+#      and the password step's checks back; ours, applied then, stays when the worker looks at its files again.
 # Needs Docker (pulls the pinned images) and python3 with jinja2 and yaml (Ansible's). A quarter of an hour, more on a
 # busy machine. CI runs it when what it tests changes (.github/workflows/sign-in-brands.yml). Every container and
 # network it makes is removed at the end. Exit 0 = all pass.
@@ -80,12 +84,26 @@ for _ in $(seq 1 90); do
 done
 docker exec "$P-server" python -c 'import urllib.request; urllib.request.urlopen("http://localhost:9000/-/health/ready/", timeout=3)' \
   >/dev/null 2>&1 || die "authentik never became ready"
-for _ in $(seq 1 60); do
-  [ "$(sql "select count(*) from authentik_flows_flow where slug in ('default-authentication-flow', 'default-invalidation-flow', 'default-password-change', 'default-user-settings-flow', 'default-authenticator-totp-setup')")" = 5 ] \
-    && [ "$(sql "select count(*) from authentik_blueprints_blueprintinstance where status <> 'successful' and enabled")" = 0 ] \
-    && [ "$(sql "select count(*) from authentik_brands_brand")" = 1 ] && break
-  sleep 5
-done
+# role_step <a task of the role, in a block or not>: its command, as the role has it, on this test's server
+APPLY_STEP="workforce blueprint applied"; AFTER_STEP="one sign-in brand"; FIRST_STEP="authentik's own set-up applied"
+role_step() {
+  local cmd
+  cmd="$(python3 -c '
+import sys, yaml
+tasks = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+[step] = [s for t in tasks for s in t.get("block", [t]) if s.get("name") == sys.argv[2]]
+print(step["ansible.builtin.shell"].replace("{{ role_path }}", sys.argv[3]).replace("workforce-deploy-authentik-server-1", sys.argv[4]))' \
+    "$REPO/ansible/roles/authentik/tasks/main.yml" "$1" "$REPO/ansible/roles/authentik" "$P-server")" || return 99
+  sh -c "$cmd" 2>&1 | grep -v '^{'
+  return "${PIPESTATUS[0]}"
+}
+to_come() { sql "select count(*) from authentik_tasks_task where (actor_name like '%apply_blueprint' or actor_name like '%blueprints_discovery') and state not in ('done', 'rejected')"; }
+echo "$(date +%T) F: a new server: the role waits for authentik's own set-up"
+T0=$(date +%s)
+out="$(role_step "$FIRST_STEP")"; check "F: the role's wait ends well" "$?:$(printf '%s\n' "$out" | tail -1 | sed 's/([0-9]* files)/(N files)/')" "0:workforce-defaults: authentik has applied its own set-up (N files)"
+echo "     it took $(( $(date +%s) - T0 )) s: $(printf '%s\n' "$out" | tail -1)"
+check "F: then nothing is queued, and every file is applied" "$(to_come):$(sql "select count(*) from authentik_blueprints_blueprintinstance where enabled and (status <> 'successful' or coalesce(last_applied_hash, '') = '')")" 0:0
+check "F: more than 25 of them" "$(sql "select count(*) > 25 from authentik_blueprints_blueprintinstance")" t
 # The worker is stopped now: from here on only this script applies blueprints, one at a time.
 docker stop "$P-worker" >/dev/null || die "worker stop"
 
@@ -136,19 +154,6 @@ apply /blueprints/workforce-app.yaml; check "D: and applies again" $? 0
 check "D: unchanged" "$(brands)" "authentik-default false Workforce true;org.e2e.test true Org false;"
 
 echo "$(date +%T) E: two brands named authentik-default"
-# role_step <the task in one of the role's blocks>: its command, as the role has it, on this test's server
-APPLY_STEP="workforce blueprint applied"; AFTER_STEP="one sign-in brand"
-role_step() {
-  local cmd
-  cmd="$(python3 -c '
-import sys, yaml
-tasks = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
-[step] = [s for t in tasks for s in t.get("block", []) if s.get("name") == sys.argv[2]]
-print(step["ansible.builtin.shell"].replace("{{ role_path }}", sys.argv[3]).replace("workforce-deploy-authentik-server-1", sys.argv[4]))' \
-    "$REPO/ansible/roles/authentik/tasks/main.yml" "$1" "$REPO/ansible/roles/authentik" "$P-server")" || return 99
-  sh -c "$cmd" 2>&1 | grep -v '^{'
-  return "${PIPESTATUS[0]}"
-}
 two_brands() { # two_brands: authentik's own (the default, with its flows) and Workforce's (the recovery flow, the branding)
   akshell "
 from authentik.brands.models import Brand
@@ -197,6 +202,23 @@ check "E: held: nothing changed" "$(brands)" "authentik-default false Workforce 
 sql "select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(120)%' and pid <> pg_backend_pid()" >/dev/null
 wait "$HOLDER" 2>/dev/null
 role_step "$APPLY_STEP" >/dev/null; check "E: let go: merged and applied" "$?:$(brands)" "0:$OURS"
+
+echo "$(date +%T) F: a new authentik changed one of its files, and its worker comes to it late"
+ours() { # ours: what authentik's own file for the sign-in changes back: the title, and how passwords are checked
+  sql "select title from authentik_flows_flow where slug = 'default-authentication-flow'"
+  sql "select 'TokenBackend' = any(select regexp_replace(unnest(p.backends), '.*\.', '')) from authentik_stages_password_passwordstage p join authentik_flows_stage s on s.stage_uuid = p.stage_ptr_id where s.name = 'default-authentication-password'"
+}
+check "F: Workforce's sign-in, before it" "$(ours | paste -sd'/')" "Sign in to Workforce/f"
+sql "update authentik_blueprints_blueprintinstance set last_applied_hash = 'an older file' where path = 'default/flow-default-authentication-flow.yaml'" >/dev/null
+docker start "$P-worker" >/dev/null || die "worker start"
+out="$(role_step "$FIRST_STEP")"; check "F: the wait ends well" $? 0
+check "F: only once authentik's own file is applied, which undid ours, and with nothing queued" "$(ours | paste -sd'/'):$(to_come)" "Welcome to authentik!/t:0"
+role_step "$APPLY_STEP" >/dev/null; check "F: ours applied after it" "$?:$(ours | paste -sd'/')" "0:Sign in to Workforce/f"
+looked() { sql "select count(*) from authentik_tasks_task where actor_name like '%blueprints_discovery' and state = 'done'"; }
+LOOKED="$(looked)"; docker restart "$P-worker" >/dev/null || die "worker restart"
+for _ in $(seq 60); do [ "$(looked)" -gt "$LOOKED" ] && [ "$(to_come)" = 0 ] && break; sleep 3; done
+check "F: the worker started again and looked at its files" "$([ "$(looked)" -gt "$LOOKED" ] && echo yes):$(to_come)" yes:0
+check "F: ours stays" "$(ours | paste -sd'/')" "Sign in to Workforce/f"
 
 echo "authentik-brand-e2e: ${PASS} passed, ${FAILN} failed"
 [ "$FAILN" = 0 ]

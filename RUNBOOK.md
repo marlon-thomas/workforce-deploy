@@ -975,7 +975,16 @@ To move the pin, append the new version to `LADDER` in that script, then run
 one's `VERIFIED_AUTHENTIK` to the new version once it passes: `bin/tests/blueprint-test.sh` fails until you do. An
 error in a sign-in policy refuses the sign-in (every policy's guard), so a broken one would refuse every sign-in.
 Run `./bin/tests/authentik-brand-e2e.sh` too (GitHub also runs it on a branch that moves the pin): every install and
-update repairs authentik's default brand with the program it tests (`ansible/roles/authentik/files/brand-repair.py`).
+update repairs authentik's default brand with the program it tests (`ansible/roles/authentik/files/brand-repair.py`),
+and waits for authentik's own set-up files with another (`defaults-first.py`, beside it).
+
+**authentik's own set-up goes first.** authentik's worker applies about thirty set-up files of its own at its first
+start, and again when a new version changes them. One applied after ours undoes part of it (the sign-in page then says
+"Welcome to authentik!"), so every install, update and upgrade waits for them before it applies ours: a few seconds
+normally, some minutes on a new server or a new authentik version. If they still aren't all applied after 20 minutes,
+ours is applied anyway, so people can sign in, and the install or update then stops with "The sign-in set-up
+(workforce-app.yaml) is not finished". Nearly always the worker isn't running: look with `docker compose ps
+authentik-worker` and `docker compose logs authentik-worker`, then run the same command again.
 
 If a step fails, fix the cause and re-run the script: it resumes from the version that is running.
 To go back instead, read `authentik_version` from the `pre-authentik-upgrade` backup's `MANIFEST`,

@@ -124,6 +124,24 @@
   environment:
     DOCKER_HOST: "unix:///run/user/{{ ak_su_uid.stdout }}/docker.sock"
 
+# authentik's own set-up files first, then ours (review of Workforce issue 652). Its worker applies them at its first
+# start, and again when a new authentik changes them, in its own time; one that comes after ours undoes part of it, until
+# the next update. defaults-first.py (its header has the whole story) waits until none is to come, 20 minutes at most.
+# It never stops the play here: ours is applied all the same, so that people can sign in, and the first administrator's
+# password leaves the file; "authentik's own set-up came first" below then says that this isn't finished.
+- name: authentik's own set-up applied
+  ansible.builtin.shell: >-
+    docker exec -i -w / workforce-deploy-authentik-server-1 python -
+    < {{ role_path }}/files/defaults-first.py
+  register: ak_defaults
+  until: (ak_defaults.rc | default(1)) in [0, 3]
+  retries: 40
+  delay: 10
+  ignore_errors: true
+  changed_when: false
+  environment:
+    DOCKER_HOST: "unix:///run/user/{{ ak_su_uid.stdout }}/docker.sock"
+
 # Deterministic CLI import — not the worker's periodic scan (observed to stop
 # scheduling silently; an 'error' instance persists until force-reapplied).
 # Workforce issue 507: authentik's worker may apply its own default-brand.yaml at this very moment, and then there are two
@@ -213,6 +231,16 @@
               ~ '. Run this again in a few minutes; if it says the same, delete the ones that are not the default'
               ~ ' in the admin pages of the sign-in server, under Brands')
              if ak_brands_said else ak_brands_no_reason }}
+
+# Not known to be so: one of authentik's own files may still come, and undo part of what was applied above.
+- name: authentik's own set-up came first
+  ansible.builtin.fail:
+    msg: >-
+      The sign-in set-up (workforce-app.yaml) is not finished:
+      it applied, but the sign-in server hasn't applied all of its own set-up yet, and what is left could undo part of
+      Workforce's. Its worker does that: check that it runs (docker compose ps authentik-worker; its log: docker compose
+      logs authentik-worker), then run this again
+  when: (ak_defaults.rc | default(1)) != 0
 
 - name: webmail blueprint applied
   ansible.builtin.command: >-

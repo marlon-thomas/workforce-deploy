@@ -2,7 +2,8 @@
 # the Workforce blueprint is applied, and the repair of two brands named authentik-default, which every install and
 # update runs (ansible/roles/authentik/files/brand-repair.py: it merges and deletes rows in the sign-in server's
 # database; Workforce issue 507). A new authentik with a changed brand model, or a change to the repair, must fail here
-# and not on a first install. It takes twenty minutes or more, so it has a workflow of its own beside validate.yml, and
+# and not on a first install. It also tries the wait for authentik's own set-up files, which go before ours
+# (defaults-first.py, beside the repair). It takes twenty minutes or more, so it has a workflow of its own beside validate.yml, and
 # runs only when something it tests has changed. The decision alone, without an authentik: bin/tests/brand-repair-test.sh,
 # in validate.yml on every push.
 name: sign-in-brands

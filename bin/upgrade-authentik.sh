@@ -198,6 +198,17 @@ rm -f "$OVERRIDE"
 docker compose up -d --no-deps authentik-server authentik-worker
 step_ok || fail "authentik $CURRENT did not come back healthy on the plain compose.yaml — inspect: docker logs $SERVER"
 
+# authentik's own set-up files first: a new version brings changed ones, its worker applies them in its own time, and one
+# that came after ours would undo part of it (the program's header has the whole story). Ours is applied below whatever
+# it answers, so that people can sign in; this script then ends by saying that it isn't finished.
+say "Waiting until authentik has applied its own sign-in set-up (20 minutes at most)…"
+for _ in 1 2 3 4 5; do
+  FIRST=0
+  docker exec -i -w / "$SERVER" python - < ansible/roles/authentik/files/defaults-first.py >/dev/null 2>&1 || FIRST=$?
+  case "$FIRST" in 0|3) break ;; esac
+  sleep 10
+done
+
 # Force-reapply the blueprint: an unchanged rendered file would be skipped by the worker's
 # content-hash discovery, but newer lines add provider fields the stored rows must now carry.
 APPLIED=0
@@ -215,4 +226,5 @@ if [ "$BP" != "successful" ]; then
   docker logs --tail 30 workforce-deploy-authentik-worker-1 2>&1 | tail -15 || true
   fail "blueprint status on $CURRENT is '$BP' (expected successful) — managed-flow slugs or provider schema likely changed; fix the blueprint, re-run the playbook (apply is deterministic), then re-run this script."
 fi
+[ "$FIRST" = 0 ] || fail "authentik is on $CURRENT and the sign-in set-up is applied, but authentik hasn't applied all of its own set-up yet, and what is left could undo part of Workforce's. Check that its worker runs (docker compose ps authentik-worker; docker compose logs authentik-worker), then run ./bin/update.sh: it applies the sign-in set-up again."
 say "authentik is on $CURRENT, blueprint applied, discovery live through the edge."
