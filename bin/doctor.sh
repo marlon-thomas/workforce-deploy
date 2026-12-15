@@ -363,7 +363,9 @@ else
   fi
 fi
 # --- sign-in code emails the sign-in server couldn't send in the last day (Workforce issue 290). authentik keeps a
-# failed send only as a failed send_mail task; counted inside it, no addresses read. Shown in Setup -> Server health
+# failed send only as a failed send_mail task; counted inside it, no addresses read. One it gave up on after its retries
+# ends as "rejected", not "error" (Workforce issue 650), so both are counted. The controller's health job runs this
+# query word for word (controller/src/proxy/policy.mjs, AK_CODE_MAIL): change both together. Shown in Setup -> Server health
 # through the health watch, and with the latest error in Setup -> Email delivery.
 # Issue 290: also unusually many in the last hour. Since issue 347 the sign-in server itself sends a person at most one
 # code a minute and 6 in 15 minutes (the blueprint's workforce-code-email-limit); this still catches many people's
@@ -375,7 +377,7 @@ if docker compose ps --status running -q authentik-server 2>/dev/null | grep -q 
 from django.utils.timezone import now
 from authentik.tasks.models import Task
 mail = Task.objects.filter(actor_name__endswith="send_mail")
-print("CODEFAIL", mail.filter(aggregated_status="error", mtime__gte=now() - timedelta(days=1)).count(),
+print("CODEFAIL", mail.filter(aggregated_status__in=("error", "rejected"), mtime__gte=now() - timedelta(days=1)).count(),
       mail.filter(mtime__gte=now() - timedelta(hours=1)).count(), mail.filter(mtime__gte=now() - timedelta(days=7)).count())' 2>/dev/null | sed -n 's/^CODEFAIL //p' | tail -1)" || CODE_ROW=""
   CODE_FAILS=""; CODE_HOUR=""; CODE_WEEK=""
   read -r CODE_FAILS CODE_HOUR CODE_WEEK <<< "$CODE_ROW" || true
