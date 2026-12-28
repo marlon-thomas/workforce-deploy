@@ -19,6 +19,8 @@
 #   7. the hermetic shell self-tests in bin/tests/ (no Docker, no network)
 #   8. the gateway files: client addresses (Workforce issue 462), flood limits (Workforce issue 519) and security
 #      headers (Workforce issue 523)
+#   9. no expression inside a run: or script: script, in workflows and composite actions (bin/check-workflow-inputs.py;
+#      Workforce issue 678)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Nothing here asks anything. Started with an input that never ends (a background tool's pipe), a check or a
@@ -513,6 +515,16 @@ for path in sys.argv[1:]:
 sys.exit(1 if failed else 0)
 PY
 [ "$RC" -ne 0 ] || echo "ok   every gateway file: no health check from outside; the application's policies; sign-in and webmail in no other site's page"
+
+echo "== workflow scripts take no expressions"
+# An input, event field or step output pasted into a run: script runs as code with the job's token; bump-test-pin did
+# that with a write token (Workforce issue 678). Values reach scripts through env:. Composite actions too.
+# shellcheck disable=SC2046 # one path per line, none with spaces
+if python3 -I bin/check-workflow-inputs.py .github/workflows/*.y*ml $(git ls-files '*action.yml' '*action.yaml'); then
+  echo "ok   no expression inside a run: or script: script"
+else
+  bad "an expression inside a workflow's or action's script"
+fi
 
 echo "== self-tests"
 for t in bin/tests/*-test.sh; do

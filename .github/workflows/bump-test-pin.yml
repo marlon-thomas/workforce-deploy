@@ -2,25 +2,53 @@
 # publish (ADR-0010): pin environments/test.env to the newly released version
 # so fresh test installs run the latest good build. Prod pins are never touched
 # here — those are human decisions.
+#
+# The version is an input anyone who can dispatch this workflow chooses, and the
+# job holds a write token, so it reaches the script only through `env:` and is
+# refused unless it is a plain x.y.z version (Workforce issue 678).
+# bin/check-workflow-inputs.py, run by bin/ci-validate.sh, refuses any workflow
+# that puts an input or event field straight into a `run:` script.
 name: bump-test-pin
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: suite version released in the private source repo
+        description: suite version released in the private source repo (x.y.z)
         required: true
         type: string
 permissions:
   contents: write
+concurrency:
+  group: bump-test-pin
+  cancel-in-progress: false
 jobs:
   bump:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - name: Pin test env to ${{ inputs.version }}
+      - name: Refuse anything but an x.y.z version
+        env:
+          VERSION: ${{ inputs.version }}
+          LC_ALL: C
+        shell: bash
         run: |
-          sed -i "s/^APP_VERSION=.*/APP_VERSION=${{ inputs.version }}/" environments/test.env
+          # The whole value, not line by line: a newline must not let a second line through.
+          if ! [[ "$VERSION" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$ ]]; then
+            echo "::error::version must be x.y.z (digits only); refusing"
+            exit 1
+          fi
+      # main as it is now, not as it was at dispatch: a run queued behind another builds on that run's pin.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+      - name: Pin the test environment to the released version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          grep -q '^APP_VERSION=' environments/test.env || { echo "::error::no APP_VERSION line in environments/test.env"; exit 1; }
+          sed -i "s/^APP_VERSION=.*/APP_VERSION=${VERSION}/" environments/test.env
+          grep -qx "APP_VERSION=${VERSION}" environments/test.env || { echo "::error::the pin was not written"; exit 1; }
           git config user.name "bump-test-pin[bot]"
           git config user.email "1000+marlon-thomas@users.noreply.github.com"
-          git commit -am "chore(ci): test env pins suite ${{ inputs.version }} (published from private source)" --allow-empty
+          git commit -am "chore(ci): test env pins suite ${VERSION} (published from private source)" --allow-empty
           git push

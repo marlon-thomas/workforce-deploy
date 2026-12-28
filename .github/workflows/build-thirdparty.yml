@@ -128,7 +128,7 @@ jobs:
           # The packages are PRIVATE — inspect needs the job's own login.
           # Index digest of the multi-platform manifest the tag now serves
           # (the same value digest-check recomputes from the bytes).
-          OWNER="${{ github.repository_owner }}"
+          OWNER="${GITHUB_REPOSITORY_OWNER}"
           MINIO_DIGEST="$(docker buildx imagetools inspect "ghcr.io/${OWNER}/minio:${MINIO_VERSION}" --format '{{json .Manifest}}' | jq -r .digest)"
           MC_DIGEST="$(docker buildx imagetools inspect "ghcr.io/${OWNER}/minio-mc:${MC_VERSION}" --format '{{json .Manifest}}' | jq -r .digest)"
           for d in "$MINIO_DIGEST" "$MC_DIGEST"; do

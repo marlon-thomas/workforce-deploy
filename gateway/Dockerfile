@@ -40,11 +40,11 @@ FROM caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b
 # Alpine keeps only the newest build of each, so this build fails rather than drifts once one moves on: then raise the
 # pin, or drop the line once the base above carries it. Busybox stays: the scripts run sh, wget and printenv in this
 # container (bin/gateway-limits.sh, bin/gateway-reload.sh). curl stays too: it has no finding with a fix.
-#   busybox, busybox-binsh, ssl_client  1.37.0-r31 -> 1.37.0-r32  CVE-2026-140044 (high)
+#   busybox, busybox-binsh, ssl_client  1.37.0-r31 -> 1.37.0-r35  CVE-2026-140044 (high); r32 left the index
 #   libcrypto3, libssl3                 3.5.9-r0   -> 3.5.10-r0   CVE-2026-124709, CVE-2026-107494 and others (high)
 #   zlib                                1.3.2-r1   -> 1.4-r0      CVE-2026-4738 (critical)
 RUN apk add --no-cache --upgrade \
-    busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
+    busybox=1.37.0-r35 busybox-binsh=1.37.0-r35 ssl_client=1.37.0-r35 \
     libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 \
     zlib=1.4-r0
 # xcaddy (XCADDY_SETCAP=1 in the builder) gives the binary cap_net_bind_service=ep, and COPY keeps it: compose.yaml's
