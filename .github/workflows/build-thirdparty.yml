@@ -28,6 +28,8 @@ name: build-thirdparty
 on:
   workflow_dispatch:
   push:
+    # main only: a branch push must never overwrite the images installs run (it did on 28 December 2026).
+    branches: [ main ]
     paths:
       - thirdparty/**
       - .github/workflows/build-thirdparty.yml
@@ -51,6 +53,7 @@ env:
 
 jobs:
   minio:
+    if: github.ref == 'refs/heads/main'   # a dispatch from a branch builds nothing
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -79,6 +82,7 @@ jobs:
           tags: ghcr.io/${{ github.repository_owner }}/minio:${{ env.MINIO_VERSION }}
 
   mc:
+    if: github.ref == 'refs/heads/main'   # a dispatch from a branch builds nothing
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
