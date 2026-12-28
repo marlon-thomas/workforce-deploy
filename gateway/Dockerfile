@@ -8,17 +8,17 @@
 #     GATEWAY_PER_ADDRESS_LIMITS=on (bin/gateway-limits.sh; RUNBOOK §7a, "Flood limits at the gateway").
 #
 # Caddy 2.11.9 (the duckdns plugin needs caddy >= 2.10 and go >= 1.24; 2.8.4 builds fatal). The builder's own Go
-# (1.27.4; that image sets GOTOOLCHAIN=local) builds it, so the builder's digest fixes the toolchain too. Built and
+# (1.27.5, GO-2026-7037/7038/7051/7052; that image sets GOTOOLCHAIN=local) builds it, so the builder's digest fixes the toolchain too. Built and
 # published by .github/workflows/build-gateway.yml as ghcr.io/<owner>/workforce-deploy-gateway, scanned there with grype
 # (--only-fixed --fail-on high); installs run it by the digest pinned in bin/lib/common.sh (GATEWAY_OWN_IMAGE), never
 # by its tag.
 # Both images pinned by digest, each plugin by a released version and every raised module and package by an exact
 # version (Workforce issues 53 and 519), so a rebuild makes the same gateway or fails.
-FROM caddy:2.11.9-builder@sha256:cda07fe9d82728c7ac44d844306d435e98131423dc7b114f05a8a8ecfff94707 AS builder
+FROM caddy:2.11.9-builder@sha256:409a9e515de42fb07fda78ac23b0c37f75d6a039858c399cad3de5c1c97eeeeb AS builder
 # Workforce issue 519: modules Caddy 2.11.9 brings in at versions with published fixes, raised in this build only, each
 # to the lowest version with the fix (xcaddy's go get only ever raises a module). golang.org/x/net is named by one of
 # its packages because the module's root holds none.
-#   golang.org/x/net                  v0.60.0 -> v0.62.0  GO-2026-6860 (high), GO-2026-6866
+#   golang.org/x/net                  v0.60.0 -> v0.64.0  GO-2026-6860 (high), GO-2026-6866, GO-2026-7051 (high)
 #   github.com/klauspost/compress     v1.20.1 -> v1.20.2  GO-2026-6865 (high)
 #   go.opentelemetry.io/otel          v1.46.0 -> v1.47.0  GO-2026-6975
 #   go.opentelemetry.io/otel/sdk      v1.46.0 -> v1.47.0  GHSA-q7gw-24fr-5p69
@@ -28,7 +28,7 @@ FROM caddy:2.11.9-builder@sha256:cda07fe9d82728c7ac44d844306d435e98131423dc7b114
 RUN xcaddy build \
     --with github.com/caddy-dns/duckdns@v0.5.0 \
     --with github.com/mholt/caddy-ratelimit@v0.1.0 \
-    --with golang.org/x/net/http2@v0.62.0 \
+    --with golang.org/x/net/http2@v0.64.0 \
     --with github.com/klauspost/compress@v1.20.2 \
     --with go.opentelemetry.io/otel@v1.47.0 \
     --with go.opentelemetry.io/otel/sdk@v1.47.0 \
