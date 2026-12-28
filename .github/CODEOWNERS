@@ -1,0 +1,4 @@
+# Every file here is deployment apparatus that customers and the test appliance run, so the owner reviews every
+# change (Workforce ADR-0012, amendment of 28 December 2026, G2b). This takes effect with the main ruleset that
+# requires pull requests and code-owner review; until the owner sets it, it only requests the review.
+* @marlon-thomas
