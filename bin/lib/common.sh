@@ -421,7 +421,7 @@ alert_address_problems() {
 # change, then run bin/images-lock.py (images.lock). bin/digest-check.py fails daily while `latest` names other bytes.
 # This digest is the build of 230dd1d (run 47841792598): Caddy 2.11.9 with both plugins, so the per-address limits
 # work on it (Workforce issue 519). The build pinned before it had the DuckDNS plugin only.
-GATEWAY_OWN_IMAGE="ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@sha256:e43f070e961688736b6560ff7be433288d12b8411cde6484a24d0877d50a30e7"
+GATEWAY_OWN_IMAGE="ghcr.io/marlon-thomas/workforce-deploy-gateway:latest@sha256:e86299ceec36d392c1f97533b9eaacc184d066bb0efe9775322a55aa8390492f"
 
 # pin_gateway_image — a .env that names stock caddy (any tag or digest: installs before issue 519, and by its tag alone
 # before issue 53) or our own gateway any other way than this bundle's pin (by tag alone, or an older digest) gets
