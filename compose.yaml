@@ -280,7 +280,7 @@ services:
   # One-shot: validate object storage, create the evidence bucket if missing,
   # and lock it down to authenticated access (spec §10.2 init requirements).
   init:
-    image: ghcr.io/marlon-thomas/minio-mc@sha256:00e5a146ff62f3c967ea45ca9de389c73f555c72eaba8711936d25cb6a80edb3  # tag: RELEASE.2024-11-17T19-35-25Z — rebuilt from pinned source (ADR-0015). Digest-only refs, verified against registry by build digest-check
+    image: ghcr.io/marlon-thomas/minio-mc@sha256:849ba37f9ed272b3e8904c60aeab38ebe1af49e4dfdabac3cd21fd34b61a0f01  # tag: RELEASE.2024-11-17T19-35-25Z — rebuilt from pinned source (ADR-0015). Digest-only refs, verified against registry by build digest-check
     restart: "no"
     user: "10103:10103"
     # Not read-only: backups and restores stage the whole evidence bucket in this container's /tmp
@@ -1136,7 +1136,7 @@ services:
       start_period: 120s
 
   object-storage:
-    image: ghcr.io/marlon-thomas/minio@sha256:00bce77b92af96d96f4ca79002904c7a35e338a0b6fd098dc0d47a312c8e125e  # tag: RELEASE.2024-10-13T13-34-11Z — rebuilt from source (ADR-0015). Digest-only, verified against registry by build digest-check
+    image: ghcr.io/marlon-thomas/minio@sha256:c294764b5bc65d2636250e9f3cf49cb5fec911c2ab92ec589f53531db6235229  # tag: RELEASE.2024-10-13T13-34-11Z — rebuilt from source (ADR-0015). Digest-only, verified against registry by build digest-check
     restart: unless-stopped
     # Its certificate folder is in a home this user hasn't got (MinIO serves plain HTTP on the private network, so the
     # folder stays empty): /tmp instead of the read-only root.
